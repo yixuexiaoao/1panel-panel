@@ -10,6 +10,7 @@ import { createJobs } from './jobs.js';
 import { api, PanelError } from './panel.js';
 import { downloadFile, MAX_UPLOAD_BYTES, uploadFile } from './file-transfer.js';
 import { fileActions } from './file-actions.js';
+import { getContainerSettings, updateContainerSettings } from './container-settings.js';
 import { createRunner, TEMP_PREFIX } from './runner.js';
 import { BUILTIN_TEMPLATES, renderScript, parseTemplate, clampTimeout, MAX_SCRIPT } from './templates.js';
 import { HttpError, mapLimit, sleep, str } from './util.js';
@@ -21,6 +22,7 @@ const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/server-tools.js': ['server-tools.js', 'text/javascript; charset=utf-8'],
+  '/container-settings.js': ['container-settings.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
 };
@@ -308,15 +310,29 @@ export function createApp(cfg, log = console.log) {
 
   const syncingTime = new Set();
   route('POST', '/api/maintenance/time/sync', WRITE, (ctx) => {
-    const job = startJob(ctx, { type: 'maintenance', title: '同步系统时间', concurrency: cfg.concurrency },
-      targetsOf(ctx.body.serverIds), async ({ serverId }) => {
+    const job = startJob(ctx, { type: 'maintenance', title: '同步系统时间', concurrency: Math.min(cfg.concurrency, 2) },
+      targetsOf(ctx.body.serverIds), async ({ serverId }, report) => {
         if (syncingTime.has(serverId)) throw new Error('该服务器已有时间同步任务正在执行');
         syncingTime.add(serverId);
+        const ntpReadTimeout = (error) => error instanceof PanelError && !error.network &&
+          /failed to read server response:\s*read udp\b.*:123:\s*i\/o timeout/i.test(error.message);
+        let retried = false;
         try {
-          await api.syncTime(panelOf(serverId));
-          return '已使用面板配置的 NTP 同步系统时间';
+          const panel = panelOf(serverId);
+          try {
+            await api.syncTime(panel);
+          } catch (error) {
+            // 此错误发生在读取 NTP 响应时，1Panel 还未修改系统时间。
+            if (!ntpReadTimeout(error)) throw error;
+            retried = true;
+            report('NTP 请求超时，稍后重试一次');
+            await sleep(cfg.ntpRetryDelayMs ?? 1500);
+            await api.syncTime(panel);
+          }
+          return retried ? '已使用面板配置的 NTP 同步系统时间（重试成功）' : '已使用面板配置的 NTP 同步系统时间';
         } catch (error) {
           if (error.network) throw new Error(`同步结果未确认，请先执行时钟巡检：${error.message}`);
+          if (retried && ntpReadTimeout(error)) throw new Error(`连续两次未收到 NTP 响应。请在原面板检查 NTP 配置，并确认该服务器到 NTP 的 UDP 123 可达。${error.message}`);
           throw error;
         } finally {
           syncingTime.delete(serverId);
@@ -338,6 +354,47 @@ export function createApp(cfg, log = console.log) {
   });
 
   // ---- 容器 ----
+  function editContainerName(name) {
+    if (typeof name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/.test(name)) {
+      throw new HttpError(400, '容器名称无效');
+    }
+    return name;
+  }
+
+  route('GET', '/api/servers/:id/container-settings', READ, ({ params, query }) => {
+    if (cfg.readOnly) throw new HttpError(403, '只读模式不提供容器环境变量');
+    return getContainerSettings(panelOf(params.id), editContainerName(query.get('name')));
+  });
+
+  const editingContainers = new Set();
+  route('POST', '/api/servers/:id/container-settings', WRITE, (ctx) => {
+    const { containerId, patch } = ctx.body;
+    const name = editContainerName(ctx.body.name);
+    const job = startJob(ctx, { type: 'container', title: '修改容器设置', detail: name, concurrency: 1 },
+      targetsOf([ctx.params.id]), async ({ serverId }, report) => {
+        const s = panelOf(serverId);
+        const key = `${s.url}\0${name}`;
+        if (editingContainers.has(key)) throw new Error('该容器已有设置任务正在执行');
+        editingContainers.add(key);
+        try {
+          let taskID;
+          try {
+            taskID = (await updateContainerSettings(s, name, patch, containerId)).taskID;
+          } catch (error) {
+            if (!error.taskID || !error.network) throw error;
+            taskID = error.taskID;
+          }
+          if (!taskID) return '容器设置未变化';
+          report('面板正在重建容器…');
+          await waitPanelTask(s, taskID, false);
+          return '容器设置已更新';
+        } finally {
+          editingContainers.delete(key);
+        }
+      });
+    return jobs.view(job);
+  });
+
   route('GET', '/api/containers', READ, ({ query }) => {
     const state = query.get('state') || 'all';
     return collect(query.get('server'), (s) =>
@@ -491,6 +548,25 @@ export function createApp(cfg, log = console.log) {
     return entry;
   }
 
+  async function waitPanelTask(s, id, includeErrorDetail = true) {
+    const deadline = Date.now() + 5 * 60_000;
+    while (Date.now() < deadline) {
+      const r = await fileActions.task(s, id).catch((e) => {
+        if (!(e instanceof PanelError && (e.network || e.status >= 500 || e.code >= 500))) throw e;
+        return null;
+      });
+      const item = r?.items?.find((entry) => entry.id === id);
+      const status = String(item?.status || '').toLowerCase();
+      if (status === 'success') return;
+      if (['failed', 'canceled', 'cancelled'].includes(status)) {
+        const detail = includeErrorDetail && item.errorMsg ? `：${String(item.errorMsg).slice(0, 400)}` : '';
+        throw new Error(`面板任务${status === 'failed' ? '失败' : '已取消'}${detail}（${id}）`);
+      }
+      await sleep(cfg.commandPollMs ?? 2000);
+    }
+    throw new Error(`等待面板结果超时，请在原面板核对后再操作（${id}）`);
+  }
+
   function startFileJob(ctx, title, detail, submit) {
     const job = startJob(ctx, { type: 'file', title, detail, concurrency: 1 }, targetsOf([ctx.params.id]), async (target, report) => {
       const s = panelOf(target.serverId);
@@ -502,22 +578,8 @@ export function createApp(cfg, log = console.log) {
         id = e.taskID;
       }
       report('面板处理中…');
-      const deadline = Date.now() + 5 * 60_000;
-      while (Date.now() < deadline) {
-        const r = await fileActions.task(s, id).catch((e) => {
-          if (!(e instanceof PanelError && (e.network || e.status >= 500 || e.code >= 500))) throw e;
-          return null;
-        });
-        const item = r?.items?.find((entry) => entry.id === id);
-        const status = String(item?.status || '').toLowerCase();
-        if (status === 'success') return '面板任务已完成';
-        if (['failed', 'canceled', 'cancelled'].includes(status)) {
-          const detail = item.errorMsg ? `：${String(item.errorMsg).slice(0, 400)}` : '';
-          throw new Error(`面板任务${status === 'failed' ? '失败' : '已取消'}${detail}（${id}）`);
-        }
-        await sleep(cfg.commandPollMs ?? 2000);
-      }
-      throw new Error(`等待面板结果超时，请在原面板核对后再操作（${id}）`);
+      await waitPanelTask(s, id);
+      return '面板任务已完成';
     });
     return jobs.view(job);
   }

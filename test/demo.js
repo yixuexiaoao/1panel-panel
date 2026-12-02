@@ -20,6 +20,7 @@ const panels = [
   ['测试机', '测试', createMockPanel({ apiKey: KEY, upgradeDelayMs: 4000 }), 'wrong-key'],
 ];
 for (const [name, group, panel, key] of panels) {
+  if (name === '香港-01') panel.state.clock.failures = ['failed to read server response: read udp 192.0.2.2:49830->192.0.2.3:123: i/o timeout'];
   panel.state.files = [
     { path: '/workspace', name: 'workspace', isDir: true, isSymlink: false },
     { path: '/workspace/readme.txt', name: 'readme.txt', isDir: false, isSymlink: false, content: '1Panel Fleet 本地演示\n' },

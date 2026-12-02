@@ -31,9 +31,10 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
     auth: { enabled: true, ipAllowed: true, clockOffsetSec: 0, html: false },
     calls: [],
     containers: [
-      { name: 'nginx', imageName: 'nginx:1.27', state: 'running', ports: ['0.0.0.0:80->80/tcp'], runTime: 'Up 3 days', isFromApp: false, isFromCompose: false },
-      { name: 'redis', imageName: 'redis:7', state: 'exited', ports: [], runTime: 'Exited', isFromApp: true, appName: 'redis', isFromCompose: false },
+      { name: 'nginx', containerID: 'a'.repeat(64), imageName: 'nginx:1.27', state: 'running', ports: ['0.0.0.0:80->80/tcp'], runTime: 'Up 3 days', isFromApp: false, isFromCompose: false },
+      { name: 'redis', containerID: 'b'.repeat(64), imageName: 'redis:7', state: 'exited', ports: [], runTime: 'Exited', isFromApp: true, appName: 'redis', isFromCompose: false },
     ],
+    containerSpecs: new Map(),
     composes: [],
     files: [],
     favorites: [],
@@ -50,6 +51,15 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ code: status, message }));
   };
+
+  function containerSpec(c) {
+    return state.containerSpecs.get(c.name) || {
+      name: c.name, image: c.imageName, hostname: 'mock-container', domainName: '', dns: ['192.0.2.53'], networks: [{ network: 'bridge' }],
+      publishAllPorts: false, exposedPorts: c.ports.length ? [{ hostIP: '0.0.0.0', hostPort: '80', containerPort: '80', protocol: 'tcp' }] : [],
+      tty: false, openStdin: false, workingDir: '/app', user: '', cmd: ['run'], entrypoint: [], cpuShares: 0, nanoCPUs: 0,
+      memory: 0, privileged: false, autoRemove: false, volumes: [], extraHosts: [], labels: ['example=keep'], env: ['APP_MODE=demo'], restartPolicy: 'unless-stopped',
+    };
+  }
 
   function submitFileTask(res, body, run) {
     if (!body.taskID) return fail(res, 400, 'taskID required');
@@ -118,6 +128,8 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
         }
         case 'POST /toolbox/device/update/conf':
           if (body.key !== 'LocalTime' || body.value !== '') return fail(res, 400, 'unexpected device setting');
+          if (state.clock.connectionLost) return res.destroy();
+          if (state.clock.failures?.length) return fail(res, 500, state.clock.failures.shift());
           if (state.clock.syncError) return fail(res, 500, state.clock.syncError);
           state.clock.offsetMs = 0;
           return ok(res);
@@ -137,6 +149,34 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
           for (const k of ['page', 'pageSize', 'state', 'orderBy', 'order']) if (!body[k]) return fail(res, 400, `${k} required`);
           const items = state.containers.filter((c) => c.name.includes(body.name || '') && (body.state === 'all' || c.state === body.state));
           return ok(res, { total: items.length, items });
+        }
+        case 'POST /containers/info': {
+          const c = state.containers.find((item) => item.name === body.name);
+          return c ? ok(res, containerSpec(c)) : fail(res, 404, '容器不存在');
+        }
+        case 'POST /containers/inspect': {
+          const c = state.containers.find((item) => item.containerID === body.id);
+          if (!c || body.type !== 'container') return fail(res, 404, '容器不存在');
+          const spec = containerSpec(c);
+          const bindings = Object.fromEntries(spec.exposedPorts.map((port) => [`${port.containerPort}/${port.protocol}`, [{ HostIp: port.hostIP, HostPort: port.hostPort }]]));
+          return ok(res, JSON.stringify({ Id: c.containerID, Name: `/${c.name}`, Config: { ExposedPorts: bindings },
+            HostConfig: { PortBindings: bindings, MemorySwap: c.memorySwap || 0, AutoRemove: false,
+              RestartPolicy: { Name: spec.restartPolicy, MaximumRetryCount: spec.restartPolicy === 'on-failure' ? 5 : 0 } },
+            NetworkSettings: { Networks: { bridge: {} } }, Mounts: [] }));
+        }
+        case 'POST /containers/update': {
+          const c = state.containers.find((item) => item.name === body.name);
+          if (!c || !body.image || !Array.isArray(body.env) || !Array.isArray(body.networks)) return fail(res, 400, '容器配置不完整');
+          return submitFileTask(res, body, () => {
+            if (state.containerUpdateError) {
+              state.fileTasks.find((task) => task.id === body.taskID).errorMsg = state.containerUpdateError;
+              return false;
+            }
+            const { taskID, forcePull, ...spec } = body;
+            state.containerSpecs.set(c.name, spec);
+            Object.assign(c, { imageName: body.image, containerID: crypto.randomBytes(32).toString('hex'), state: 'running' });
+            return true;
+          });
         }
         case 'POST /containers/operate': {
           if (!Array.isArray(body.names) || !body.operation) return fail(res, 400, 'names/operation required');
@@ -159,7 +199,7 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
         case 'POST /containers':
           if (!body.name || !body.image) return fail(res, 400, 'name/image required');
           if (state.containers.some((c) => c.name === body.name)) return fail(res, 500, '容器名称已存在');
-          state.containers.push({ name: body.name, imageName: body.image, state: 'running', ports: body.exposedPorts.map((p) => `${p.hostPort}->${p.containerPort}/${p.protocol}`), runTime: 'Up 1 second' });
+          state.containers.push({ name: body.name, containerID: crypto.randomBytes(32).toString('hex'), imageName: body.image, state: 'running', ports: body.exposedPorts.map((p) => `${p.hostPort}->${p.containerPort}/${p.protocol}`), runTime: 'Up 1 second', isFromApp: false, isFromCompose: false });
           return ok(res);
         case 'POST /containers/image/pull':
           if (!Array.isArray(body.imageName) || !body.imageName.length) return fail(res, 400, 'imageName required');

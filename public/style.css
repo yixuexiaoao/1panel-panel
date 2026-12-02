@@ -83,7 +83,7 @@ a:hover { text-decoration: underline; }
 .btn.link { min-height: 30px; border: 1px solid transparent; background: none; color: var(--accent); padding: 3px 6px; }
 .btn.link:hover { background: var(--accent-bg); }
 .btn.link.danger { color: var(--bad); }
-input[type=text], input[type=password], input[type=search], select, textarea {
+input[type=text], input[type=password], input[type=search], input[type=number], select, textarea {
   min-width: 0; min-height: 36px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
 }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width: 16px; height: 16px; flex: none; }

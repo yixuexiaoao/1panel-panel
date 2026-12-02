@@ -1,5 +1,6 @@
 // 1Panel Fleet 前端。所有来自面板的数据都经 textContent 渲染，不拼接 HTML。
 import { renderServerFiles, renderServerCronjobs } from './server-tools.js';
+import { openContainerSettings } from './container-settings.js';
 
 const state = {
   me: null,
@@ -168,8 +169,17 @@ function showJob(job) {
     return;
   }
   const failed = job.items.filter((i) => i.status === 'failed');
-  if (!failed.length && job.items.length === 1) return toast(job.items[0].message || '操作成功');
-  modal(`${job.title}：成功 ${job.items.length - failed.length} / 失败 ${failed.length}`, jobTable(job), [], { wide: true });
+  if (!failed.length && job.items.length === 1) return toast(job.items[0].message || '操作成功', false,
+    h('a', { href: `#/jobs?job=${encodeURIComponent(job.id)}` }, '查看任务'));
+  modal(`${job.title}：成功 ${job.items.length - failed.length} / 失败 ${failed.length}`, jobTable(job), [
+    { label: '查看任务详情', onClick: () => { location.hash = `#/jobs?job=${encodeURIComponent(job.id)}`; } },
+  ], { wide: true });
+}
+
+function clockError(message) {
+  const ntpTimeout = !String(message).includes('连续两次未收到 NTP 响应') && /read udp.*i\/o timeout/i.test(String(message));
+  return h('div', null, h('span', { class: 'error' }, message), ntpTimeout && h('p', { class: 'muted' },
+    '面板查询 NTP 的 UDP 连接超时。请检查该服务器到其已配置 NTP 的 UDP 123 端口是否可达，并核对 NTP 地址；网络恢复后可重新巡检。'));
 }
 
 const JOB_BADGE = { pending: ['等待', ''], running: ['进行中', 'warn'], success: ['成功', 'ok'], failed: ['失败', 'bad'] };
@@ -179,7 +189,7 @@ function jobTable(job) {
     h('tbody', null, job.items.map((it) => h('tr', null,
       h('td', null, h('a', { href: serverHref(it.serverId) }, it.name)),
       h('td', null, h('span', { class: `badge ${JOB_BADGE[it.status][1]}` }, JOB_BADGE[it.status][0])),
-      h('td', null, it.message || '', it.output != null && h('details', { class: 'job-output' },
+      h('td', null, job.type === 'maintenance' && it.status === 'failed' ? clockError(it.message || '执行失败') : it.message || '', it.output != null && h('details', { class: 'job-output' },
         h('summary', null, '查看输出'), h('pre', { class: 'mono' }, it.output)))))));
 }
 
@@ -224,7 +234,7 @@ function renderLogin() {
 // ---------- 外壳与路由 ----------
 const VIEWS = [
   ['servers', '服务器', viewServers],
-  ['containers', '跨服务器容器', viewContainers],
+  ['maintenance', '运维中心', viewMaintenance],
   ['jobs', '任务', viewJobs],
   ['audit', '操作日志', viewAudit],
 ];
@@ -232,7 +242,7 @@ const VIEWS = [
 function renderShell() {
   const current = location.hash.replace(/^#\/?/, '').split('?')[0] || 'servers';
   const detail = current.match(/^servers\/([^/]+)(?:\/([^/]+))?$/);
-  const view = VIEWS.find((v) => v[0] === current) || VIEWS[0];
+  const view = VIEWS.find((v) => v[0] === (current === 'containers' ? 'maintenance' : current)) || VIEWS[0];
   clearInterval(state.timer);
   state.cleanup?.();
   state.cleanup = null;
@@ -250,7 +260,7 @@ function renderShell() {
           h('button', { class: 'btn small', onclick: busy(async () => { await api('POST', '/api/logout'); renderLogin(); }) }, '退出登录'))),
       h('div', { class: 'app-workspace' },
         h('header', { class: 'app-topbar' },
-          h('span', { class: 'app-location' }, detail ? '服务器管理' : view[1]),
+          h('span', { class: 'app-location' }, detail ? '服务器管理' : current === 'containers' ? '容器与编排' : view[1]),
           h('span', { class: 'spacer' }),
           state.me.readOnly && h('span', { class: 'badge warn' }, '只读模式'),
           h('button', { class: 'btn server-switch-button', onclick: busy(openServerSwitcher), 'aria-keyshortcuts': 'Control+k Meta+k' },
@@ -262,7 +272,8 @@ function renderShell() {
     } catch {
       fill(main, h('div', { class: 'empty' }, '服务器地址无效'));
     }
-  } else view[2](main);
+  } else if (current === 'containers') viewContainers(main);
+  else view[2](main);
 }
 
 const canWrite = () => Boolean(state.me && !state.me.readOnly);
@@ -367,7 +378,7 @@ function maintenanceDialog(servers) {
           h('thead', null, h('tr', null, ['服务器', '结果', '服务器时间', '时区', '时钟偏差（秒）', 'NTP 服务器'].map((label) => h('th', null, label)))),
           h('tbody', null, results.map((item) => h('tr', null,
             h('td', null, item.name),
-            h('td', null, item.error ? h('span', { class: 'error' }, item.error) : h('span', { class: 'badge ok' }, '检查成功')),
+            h('td', null, item.error ? clockError(item.error) : h('span', { class: 'badge ok' }, '检查成功')),
             h('td', { class: 'mono' }, item.result?.time ?? '-'),
             h('td', null, item.result?.timeZone || '-'),
             h('td', { class: 'num' }, item.result?.offsetSeconds ?? '-'),
@@ -385,15 +396,90 @@ function maintenanceDialog(servers) {
     onClick: async () => {
       if (running) return false;
       running = true;
+      fill(feedback, h('p', { class: 'muted' }, '正在提交时间同步任务…'));
       try {
         const job = await api('POST', '/api/maintenance/time/sync', { serverIds });
         if (body.isConnected) location.hash = `#/jobs?job=${encodeURIComponent(job.id)}`;
+      } catch (error) {
+        if (body.isConnected) fill(feedback, clockError(error.message));
+        return false;
       } finally {
         running = false;
       }
     },
   });
   modal(targets.length === 1 ? `${targets[0].name} · 运维` : '批量运维', body, buttons, { wide: true });
+}
+
+async function viewMaintenance(main) {
+  const selected = new Set(state.selected);
+  const table = h('div', { class: 'card' });
+  const selectedNames = h('div', { class: 'maintenance-targets', role: 'status', 'aria-live': 'polite' });
+  const count = h('strong');
+  const run = h('button', { class: 'btn primary', disabled: true, onclick: () =>
+    maintenanceDialog(state.servers.filter((server) => selected.has(server.id))) }, '对所选服务器执行运维');
+  const search = h('input', { type: 'search', placeholder: '搜索名称 / 分组 / 地址', 'aria-label': '搜索运维目标', oninput: draw });
+  const all = h('input', { type: 'checkbox', 'aria-label': '选择当前显示的全部运维目标', onchange: () => {
+    for (const server of visible()) all.checked ? selected.add(server.id) : selected.delete(server.id);
+    syncSelection();
+  } });
+  const boxes = new Map();
+  main.append(
+    pageHeading('运维中心', '选择服务器执行资源巡检、连接与时钟巡检、时间同步。',
+      h('a', { class: 'btn', href: '#/containers' }, '容器与编排')),
+    h('div', { class: 'toolbar' }, search, h('span', { class: 'spacer' }),
+      h('button', { class: 'btn', onclick: busy(async () => { await loadServers(); draw(); }) }, '刷新服务器列表')),
+    h('div', { class: 'selection-bar' }, count, h('span', { class: 'spacer' }),
+      h('button', { class: 'btn small', onclick: () => { selected.clear(); syncSelection(); } }, '取消选择'), run),
+    selectedNames, table);
+
+  function visible() {
+    const query = search.value.trim().toLowerCase();
+    return state.servers.filter((server) => [server.name, server.group, server.url, server.status.hostname]
+      .some((value) => String(value || '').toLowerCase().includes(query)));
+  }
+
+  function syncSelection() {
+    const targets = state.servers.filter((server) => selected.has(server.id));
+    for (const [id, box] of boxes) box.checked = selected.has(id);
+    all.checked = boxes.size > 0 && [...boxes.keys()].every((id) => selected.has(id));
+    all.indeterminate = !all.checked && [...boxes.keys()].some((id) => selected.has(id));
+    all.disabled = boxes.size === 0;
+    count.textContent = `已选择 ${targets.length} 台服务器`;
+    run.disabled = targets.length === 0;
+    fill(selectedNames, targets.length
+      ? h('p', null, '本次运维目标：', targets.map((server) => server.name).join('、'))
+      : h('p', { class: 'muted' }, '勾选下方服务器以选择运维目标。离线服务器也可选择，执行后逐台显示结果。'));
+  }
+
+  function draw() {
+    if (!main.isConnected) return;
+    const ids = new Set(state.servers.map((server) => server.id));
+    for (const id of selected) if (!ids.has(id)) selected.delete(id);
+    boxes.clear();
+    const rows = visible().map((server) => {
+      const box = h('input', { type: 'checkbox', 'aria-label': `运维目标 ${server.name}`, checked: selected.has(server.id), onchange: () => {
+        box.checked ? selected.add(server.id) : selected.delete(server.id);
+        syncSelection();
+      } });
+      boxes.set(server.id, box);
+      return h('tr', null, h('td', null, box),
+        h('td', null, h('a', { href: serverHref(server.id) }, server.name), h('div', { class: 'muted' }, server.url)),
+        h('td', null, server.group || '未分组'),
+        h('td', null, h('span', { class: `badge ${server.status.state === 'online' ? 'ok' : ''}` },
+          server.status.state === 'online' ? '在线' : server.status.state === 'offline' ? '离线' : '待检查')));
+    });
+    fill(table, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, all), h('th', null, '服务器'), h('th', null, '分组'), h('th', null, '连接状态'))),
+      h('tbody', null, rows.length ? rows : h('tr', null, h('td', { colSpan: 4, class: 'empty' }, '没有匹配的服务器')))));
+    syncSelection();
+  }
+  try {
+    await loadServers();
+    draw();
+  } catch (error) {
+    if (main.isConnected) fill(table, h('div', { class: 'empty' }, error.message));
+  }
 }
 
 async function viewServer(main, serverId, selectedTab) {
@@ -712,7 +798,7 @@ function viewServers(main) {
 const STATE_BADGE = { running: 'ok', exited: 'bad', dead: 'bad', paused: 'warn', restarting: 'warn', created: '' };
 
 function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
-  if (!server) main.append(pageHeading('跨服务器容器'));
+  if (!server) main.append(pageHeading('容器与编排', '', h('a', { class: 'btn', href: '#/maintenance' }, '返回运维中心')));
   let tab = initialTab;
   let groups = [];
   let requestVersion = 0;
@@ -824,6 +910,8 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
           : h('button', { class: 'btn link', onclick: busy(() => operate(one, 'start', c.name)) }, '启动'),
         h('button', { class: 'btn link', onclick: busy(() => operate(one, 'restart', c.name)) }, '重启'),
         h('button', { class: 'btn link', onclick: () => upgradeContainerDialog(g, c) }, '升级'),
+        !c.isFromApp && !c.isFromCompose && h('button', { class: 'btn link', onclick: busy(() =>
+          openContainerSettings({ api, h, field, check, modal, toast, showJob, isActive: () => main.isConnected }, g, c, reload)) }, '编辑设置'),
         h('button', { class: 'btn link danger', onclick: busy(() => operate(one, 'remove', c.name)) }, '删除'),
       ]));
   }

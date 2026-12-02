@@ -14,7 +14,7 @@ const PASSWORD = 'test-password';
 let dataDir, app, base, panel, panelUrl, cookie;
 
 function makeApp(extra = {}) {
-  const cfg = { ...loadConfig({ DATA_DIR: dataDir, ADMIN_PASSWORD: PASSWORD, POLL_INTERVAL: '0' }), upgradePollMs: 50, upgradeTimeoutMs: 5000, commandPollMs: 5, ...extra };
+  const cfg = { ...loadConfig({ DATA_DIR: dataDir, ADMIN_PASSWORD: PASSWORD, POLL_INTERVAL: '0' }), upgradePollMs: 50, upgradeTimeoutMs: 5000, commandPollMs: 5, ntpRetryDelayMs: 5, ...extra };
   return createApp(cfg, () => {});
 }
 
@@ -248,6 +248,50 @@ test('容器：列表、筛选、启停、升级镜像、创建、删除', async
   job = (await call('POST', '/api/containers/operate', { operation: 'remove', targets: [{ serverId: s.id, names: ['web'] }] })).json.data;
   assert.equal(job.status, 'success');
   assert.ok(!panel.state.containers.some((c) => c.name === 'web'));
+});
+
+test('编辑独立容器使用原配置合并变更，等待重建结果并保护变量值', async () => {
+  const [server] = (await call('GET', '/api/servers')).json.data;
+  const url = `/api/servers/${server.id}/container-settings`;
+  const read = (name) => call('GET', `${url}?name=${name}`);
+  const update = async (containerId, patch) => {
+    const posted = await call('POST', url, { name: 'nginx', containerId, patch });
+    assert.equal(posted.status, 200);
+    return (await waitJob(posted.json.data.id)).items[0];
+  };
+  assert.equal((await read('redis')).status, 409);
+  const current = await read('nginx');
+  assert.equal(current.status, 200);
+  assert.deepEqual(current.json.data.env, ['APP_MODE=demo']);
+  const { containerId } = current.json.data;
+  const marker = 'fixture-secret-not-real';
+  const env = [`FLAG= ${marker}=\n尾部 `, 'EMPTY='];
+  const result = await update(containerId, { env, nanoCPUs: 1.25, memory: 256, restartPolicy: 'always' });
+  assert.match(result.message, /已更新/);
+  const sent = panel.state.calls.findLast((c) => c.key === 'POST /containers/update').body;
+  assert.deepEqual(sent.env, env);
+  assert.deepEqual(sent.exposedPorts, [{ hostIP: '0.0.0.0', hostPort: '80', containerPort: '80', protocol: 'tcp' }]);
+  assert.deepEqual(sent.labels, ['example=keep']);
+  assert.deepEqual(sent.dns, ['192.0.2.53']);
+  assert.equal(sent.image, current.json.data.image);
+  assert.equal(sent.restartPolicy, 'always');
+  assert.equal(sent.nanoCPUs, 1.25);
+  assert.equal(sent.memory, 256);
+  const latest = (await read('nginx')).json.data;
+  assert.notEqual(latest.containerId, containerId);
+  const stale = await update(containerId, { env: [] });
+  assert.match(stale.message, /已被替换/);
+  panel.state.containerUpdateError = `upstream mentions ${marker}`;
+  try {
+    const failed = await update(latest.containerId, { env: [] });
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.message, /面板任务失败/);
+    assert.doesNotMatch(failed.message, new RegExp(marker));
+  } finally {
+    delete panel.state.containerUpdateError;
+  }
+  assert.doesNotMatch(JSON.stringify((await call('GET', '/api/audit')).json.data), new RegExp(marker));
+  assert.doesNotMatch(JSON.stringify((await call('GET', '/api/containers')).json.data), new RegExp(marker));
 });
 
 test('buildContainerSpec 拒绝格式错误的输入', () => {
@@ -574,6 +618,34 @@ test('批量时钟巡检和同步：使用面板当前 NTP，逐台报告结果'
   }
 });
 
+test('时间同步仅重试明确的 NTP 读超时，HTTP 断线结果不确定时不重试', async () => {
+  const [server] = (await call('GET', '/api/servers')).json.data;
+  const timeout = '服务错误: failed to read server response: read udp 192.0.2.2:49830->192.0.2.3:123: i/o timeout';
+  const run = async () => {
+    const r = await call('POST', '/api/maintenance/time/sync', { serverIds: [server.id] });
+    assert.equal(r.status, 200);
+    return (await waitJob(r.json.data.id)).items[0];
+  };
+  const attempts = () => panel.state.calls.filter((item) => item.key === 'POST /toolbox/device/update/conf').length;
+  try {
+    const before = attempts();
+    panel.state.clock.failures = [timeout];
+    assert.match((await run()).message, /重试成功/);
+    assert.equal(attempts() - before, 2);
+    panel.state.clock.failures = [timeout, timeout];
+    const failed = await run();
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.message, /连续两次.*UDP 123/);
+    assert.equal(attempts() - before, 4);
+    panel.state.clock.connectionLost = true;
+    assert.match((await run()).message, /同步结果未确认/);
+    assert.equal(attempts() - before, 5);
+  } finally {
+    delete panel.state.clock.failures;
+    delete panel.state.clock.connectionLost;
+  }
+});
+
 test('只读模式：可查看和刷新，变更操作被拒绝', async () => {
   await app.close();
   app = makeApp({ readOnly: true });
@@ -581,6 +653,9 @@ test('只读模式：可查看和刷新，变更操作被拒绝', async () => {
   const login = await call('POST', '/api/login', { username: 'admin', password: PASSWORD }, { auth: false });
   cookie = login.res.headers.get('set-cookie').split(';')[0];
   const servers = (await call('GET', '/api/servers')).json.data;
+  const settingsRoute = `/api/servers/${servers[0].id}/container-settings`;
+  assert.equal((await call('GET', `${settingsRoute}?name=nginx`)).status, 403);
+  assert.equal((await call('POST', settingsRoute, { name: 'nginx' })).status, 403);
   assert.equal((await call('POST', '/api/maintenance/time/check', { serverIds: [servers[0].id] })).status, 200);
   assert.equal((await call('POST', '/api/maintenance/resources', { serverIds: [servers[0].id] })).status, 200);
   assert.equal((await call('POST', '/api/maintenance/time/sync', { serverIds: [servers[0].id] })).status, 403);
@@ -605,6 +680,7 @@ test('操作日志有记录，静态资源与安全响应头正常', async () =>
   const module = await fetch(base + '/server-tools.js');
   assert.equal(module.status, 200);
   assert.match(module.headers.get('content-type'), /^text\/javascript/);
+  assert.equal((await fetch(base + '/container-settings.js')).status, 200);
   assert.equal((await fetch(base + '/../package.json')).status, 404);
   assert.equal((await fetch(base + '/server/app.js')).status, 404);
 });
