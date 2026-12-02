@@ -18,13 +18,36 @@ export function renderServerFiles(main, ctx) {
   let uploading = false;
   let stopUpload = false;
   let uploadMaxBytes = 100 * 1024 * 1024;
-  let page = 1;
+  let page = Number(initialQuery.get('page')) || 1;
+  if (!Number.isSafeInteger(page) || page < 1) page = 1;
+  let searchTimer;
+  let refreshTimer;
+  let clipboard;
+  let dragDepth = 0;
+  const jobTimers = new Set();
+  const refreshPaths = new Set();
   let request = 0;
   let disposed = false;
   let directoryReady = false;
+  let directoryLoading = false;
   const pathInput = h('input', { class: 'file-address', type: 'text', value: directory, 'aria-label': '目录路径', placeholder: '/绝对路径' });
-  const searchInput = h('input', { type: 'search', value: initialQuery.get('q') || '', placeholder: '搜索当前目录', 'aria-label': '搜索当前目录' });
-  const showHidden = h('input', { type: 'checkbox', checked: initialQuery.get('showHidden') !== 'false', onchange: busy(async () => { page = 1; await reload(); }) });
+  const searchInput = h('input', { type: 'search', value: initialQuery.get('q') || '', placeholder: '搜索当前目录', 'aria-label': '搜索当前目录', oninput: () => {
+    clearTimeout(searchTimer);
+    request++;
+    clearSearchButton.hidden = !searchInput.value;
+    page = 1;
+    searchTimer = setTimeout(() => { searchTimer = null; void reload(); }, 300);
+  } });
+  const clearSearchButton = h('button', { class: 'btn small file-search-clear', type: 'button', hidden: !searchInput.value, onclick: () => {
+    searchInput.value = '';
+    clearSearchButton.hidden = true;
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    page = 1;
+    void reload();
+    searchInput.focus();
+  } }, '清空');
+  const showHidden = h('input', { type: 'checkbox', checked: initialQuery.get('showHidden') !== 'false', onchange: busy(async () => { clearTimeout(searchTimer); searchTimer = null; page = 1; await reload(); }) });
   const favoriteList = h('div', { class: 'file-favorite-list' });
   const favoritesStatus = h('div', { class: 'muted', role: 'status' });
   const favoriteButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: () => addFavorite() }, '收藏此目录');
@@ -36,11 +59,91 @@ export function renderServerFiles(main, ctx) {
   const stopButton = h('button', { class: 'btn small', type: 'button', onclick: () => { stopUpload = true; activeUpload?.abort(); } }, '停止上传');
   const breadcrumbs = h('nav', { class: 'server-breadcrumb', 'aria-label': '文件路径' });
   const list = h('div', { class: 'card' });
+  const dropHint = h('div', { class: 'file-drop-hint', role: 'status' });
+  const dropZone = h('div', { class: 'file-drop-zone', ondragenter: dragOver, ondragover: dragOver, ondragleave: dragLeave, ondrop: dropFiles }, list, dropHint);
+  const clipboardBar = h('div', { class: 'toolbar file-clipboard', hidden: true });
+  const pasteButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: () => pasteEntry().catch((error) => toast(error.message, true)) }, '粘贴');
   const pages = h('div', { class: 'toolbar server-file-pagination' });
   const status = h('div', { class: 'muted', role: 'status' });
-  const operationNotice = h('div', { class: 'file-operation-notice', role: 'status' });
+  const operationNotice = h('div', { class: 'file-operation-notice file-operation-list', role: 'status' });
   const createFileButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: () => createEntry(false) }, '新建文件');
   const createDirectoryButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: () => createEntry(true) }, '新建目录');
+
+  function drawClipboard() {
+    clipboardBar.hidden = !clipboard;
+    if (!clipboard) return;
+    pasteButton.disabled = !canWrite() || !directoryReady || clipboard.pending || uploading || parentPath(clipboard.path) === directory ||
+      (clipboard.isDir && (directory === clipboard.path || directory.startsWith(`${clipboard.path}/`)));
+    pasteButton.title = parentPath(clipboard.path) === directory ? '进入其他目录后粘贴' :
+      clipboard.isDir && (directory === clipboard.path || directory.startsWith(`${clipboard.path}/`)) ? '不能粘贴到自身或子目录' : '';
+    const stateText = clipboard.pending ? '结果待确认' : clipboard.operation === 'move' ? '待移动' : '待复制';
+    fill(clipboardBar, h('span', { class: 'file-clipboard-name', title: clipboard.path }, `${stateText}：${clipboard.name}`), pasteButton,
+      h('button', { class: 'btn link', type: 'button', onclick: () => { clipboard = null; drawClipboard(); } }, '清除'));
+  }
+
+  function copyEntry(item, operation) {
+    clipboard = { path: item.path, name: item.name, isDir: item.isDir, operation, pending: false };
+    drawClipboard();
+    toast(`已${operation === 'move' ? '剪切' : '复制'}，请进入目标目录后粘贴`);
+  }
+
+  async function pasteEntry() {
+    if (!clipboard || !canWrite() || !directoryReady || clipboard.pending || uploading || disposed) return;
+    if (parentPath(clipboard.path) === directory || (clipboard.isDir && (directory === clipboard.path || directory.startsWith(`${clipboard.path}/`)))) return;
+    const selected = clipboard;
+    const destination = directory;
+    selected.pending = true;
+    drawClipboard();
+    try {
+      const job = await api('POST', `${prefix}/transfer`, { path: selected.path, destination, operation: selected.operation });
+      reportJob(job, [parentPath(selected.path), destination], (status) => {
+        if (clipboard !== selected) return;
+        if (status === 'success') clipboard = null;
+        else if (status === 'failed') selected.pending = false;
+        drawClipboard();
+      });
+    } catch (error) {
+      if (clipboard === selected) selected.pending = false;
+      drawClipboard();
+      throw error;
+    }
+  }
+
+  function acceptsFiles(event) {
+    return Array.from(event.dataTransfer?.types || []).includes('Files');
+  }
+
+  function dragOver(event) {
+    if (!acceptsFiles(event)) return;
+    event.preventDefault();
+    const ready = canWrite() && directoryReady && !uploading && !disposed;
+    event.dataTransfer.dropEffect = ready ? 'copy' : 'none';
+    if (event.type === 'dragenter') dragDepth++;
+    dropZone.classList.toggle('is-dragging', ready);
+    dropHint.textContent = ready ? `松开以上传到 ${directory}` : uploading ? '当前上传完成后可继续添加文件' : '当前目录不可上传';
+  }
+
+  function dragLeave() {
+    if (!dragDepth) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) { dropZone.classList.remove('is-dragging'); dropHint.textContent = ''; }
+  }
+
+  function dropFiles(event) {
+    if (!acceptsFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    dropZone.classList.remove('is-dragging');
+    dropHint.textContent = '';
+    if (!canWrite() || !directoryReady || uploading || disposed) return;
+    const entries = [...(event.dataTransfer.items || [])];
+    if (entries.some((entry) => entry.webkitGetAsEntry?.()?.isDirectory)) {
+      toast('请拖入文件，目录请先压缩后上传', true);
+      return;
+    }
+    const files = [...(event.dataTransfer.files || [])];
+    if (files.length) void uploadFiles(files);
+  }
 
   function drawFavorites() {
     fill(favoriteList, favorites.length ? favorites.map((item) => h('div', { class: 'file-favorite' },
@@ -102,11 +205,12 @@ export function renderServerFiles(main, ctx) {
   }
 
   async function uploadFiles(files) {
-    if (!directoryReady || disposed || uploading) return;
+    if (!canWrite() || !directoryReady || disposed || uploading) return;
     const destination = directory;
     transferDestination.textContent = destination;
     fill(transferList);
     uploading = true;
+    drawClipboard();
     stopUpload = false;
     uploadButton.disabled = true;
     stopButton.disabled = false;
@@ -144,7 +248,8 @@ export function renderServerFiles(main, ctx) {
     fileInput.value = '';
     if (!disposed) {
       uploadButton.disabled = !directoryReady;
-      await reload();
+      if (directory === destination) await reload();
+      drawClipboard();
       toast(`上传完成：${completed} / ${files.length} 个文件成功`);
     }
   }
@@ -161,7 +266,9 @@ export function renderServerFiles(main, ctx) {
 
   async function navigate(value) {
     if (!value.startsWith('/') || value.includes('\0')) throw new Error('请输入以 / 开头的绝对目录路径');
-    if (value !== directory) searchInput.value = '';
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    if (value !== directory) { searchInput.value = ''; clearSearchButton.hidden = true; }
     directory = value.replace(/\/+$/, '') || '/';
     page = 1;
     pathInput.value = directory;
@@ -220,13 +327,67 @@ export function renderServerFiles(main, ctx) {
     } }]);
   }
 
-  function reportJob(job) {
-    if (job.status === 'failed') {
-      const message = job.items?.find((item) => item.status === 'failed')?.message;
-      throw new Error(message || '操作失败，请在任务页查看详情');
+  function queueDirectoryRefresh(paths) {
+    for (const path of paths) refreshPaths.add(path);
+    if (refreshTimer || disposed) return;
+    const refreshWhenIdle = () => {
+      refreshTimer = null;
+      if (disposed) return;
+      if (uploading || directoryLoading || searchTimer) {
+        refreshTimer = setTimeout(refreshWhenIdle, 500);
+        return;
+      }
+      const affected = refreshPaths.has(directory);
+      refreshPaths.clear();
+      if (affected && directoryReady) void reload();
+    };
+    refreshTimer = setTimeout(refreshWhenIdle, 350);
+  }
+
+  function reportJob(job, affectedPaths = [directory], onFinished = () => {}) {
+    const message = h('span');
+    const jobLink = h('a', { href: `#/jobs?job=${encodeURIComponent(job.id)}` }, '查看任务');
+    const row = h('div', { class: 'file-operation-entry' }, message, ' ', jobLink);
+    operationNotice.prepend(row);
+    const update = (current) => {
+      if (current.status === 'running') {
+        message.textContent = `${current.title || '文件操作'}正在进行…`;
+        return false;
+      }
+      if (current.status === 'success') {
+        message.textContent = `${current.title || '文件操作'}已完成`;
+        message.className = 'file-transfer-success';
+        queueDirectoryRefresh(affectedPaths);
+      } else {
+        message.textContent = current.items?.find((item) => item.status === 'failed')?.message || '文件操作失败';
+        message.className = 'error';
+      }
+      onFinished(current.status);
+      return true;
+    };
+    if (update(job)) return;
+    const startedAt = Date.now();
+    const deadline = startedAt + 330_000;
+    const poll = async () => {
+      if (disposed) return;
+      try {
+        const current = await api('GET', `/api/jobs/${encodeURIComponent(job.id)}`);
+        if (disposed || update(current)) return;
+      } catch (error) {
+        if (disposed) return;
+        message.textContent = `暂时无法读取操作进度：${error.message}`;
+      }
+      if (Date.now() >= deadline) {
+        message.textContent = '操作结果仍待确认，请在任务页继续查看';
+        return;
+      }
+      schedulePoll(Date.now() - startedAt < 20_000 ? 1500 : 5000);
+    };
+    function schedulePoll(delay) {
+      const timer = setTimeout(() => { jobTimers.delete(timer); void poll(); }, delay);
+      jobTimers.add(timer);
     }
-    fill(operationNotice, h('span', null, job.status === 'running' ? '操作已提交，进度和结果请在任务页查看。' : '操作已处理，可在任务页查看结果。'),
-      ' ', h('a', { href: '#/jobs' }, '查看任务'));
+    schedulePoll(1500);
   }
 
   function transferEntry(item, operation) {
@@ -236,8 +397,7 @@ export function renderServerFiles(main, ctx) {
       h('p', { class: 'mono file-path-label' }, item.path), field('目标目录', destination)),
       [{ label, onClick: async () => {
         if (!destination.value.startsWith('/')) throw new Error('目标目录必须为绝对路径');
-        reportJob(await api('POST', `${prefix}/transfer`, { path: item.path, destination: destination.value, operation }));
-        await reload();
+        reportJob(await api('POST', `${prefix}/transfer`, { path: item.path, destination: destination.value, operation }), [parentPath(item.path), destination.value]);
       } }]);
   }
 
@@ -277,8 +437,7 @@ export function renderServerFiles(main, ctx) {
       [{ label: '开始压缩', onClick: async () => {
         entryName(name.value);
         if (!destination.value.startsWith('/')) throw new Error('保存目录必须为绝对路径');
-        reportJob(await api('POST', `${prefix}/compress`, { path: item.path, destination: destination.value, name: name.value, format: format.value }));
-        await reload();
+        reportJob(await api('POST', `${prefix}/compress`, { path: item.path, destination: destination.value, name: name.value, format: format.value }), [destination.value]);
       } }]);
   }
 
@@ -292,25 +451,30 @@ export function renderServerFiles(main, ctx) {
       field('目标目录', destination, '选择一个新建或空目录'), field('压缩格式', format)),
       [{ label: '开始解压', onClick: async () => {
         if (!destination.value.startsWith('/')) throw new Error('目标目录必须为绝对路径');
-        reportJob(await api('POST', `${prefix}/decompress`, { path: item.path, destination: destination.value, format: format.value }));
-        await reload();
+        reportJob(await api('POST', `${prefix}/decompress`, { path: item.path, destination: destination.value, format: format.value }), [parentPath(destination.value), destination.value]);
       } }]);
   }
 
   function moreActions(item) {
+    const nested = parentPath(item.path) !== '/';
     const actions = [
+      ['复制', () => copyEntry(item, 'copy')],
+      ...(nested ? [['剪切', () => copyEntry(item, 'move')]] : []),
       ['重命名', () => renameEntry(item)],
       ['复制到…', () => transferEntry(item, 'copy')],
-      ['移动到…', () => transferEntry(item, 'move')],
-      ['修改权限', () => changeMode(item)],
-      ['修改所有者', () => changeOwner(item)],
+      ...(nested ? [['移动到…', () => transferEntry(item, 'move')], ['修改权限', () => changeMode(item)], ['修改所有者', () => changeOwner(item)]] : []),
       ['压缩…', () => compressEntry(item)],
       ...(!item.isDir && /\.(zip|tar\.gz|tar|7z|rar|tar\.bz2)$/i.test(item.name) ? [['解压到…', () => decompressEntry(item)]] : []),
-      ...(item.path.split('/').filter(Boolean).length > 1 ? [['删除', () => deleteEntry(item), true]] : []),
+      ...(nested ? [['删除', () => deleteEntry(item), true]] : []),
     ];
+    const properties = h('dl', { class: 'file-properties' },
+      [['大小', item.isDir ? '—' : fmtBytes(item.size)], ['权限', item.mode], ['修改时间', fmtTime(item.modTime)],
+        ['所有者', [item.user, item.group].filter(Boolean).join(' / ')]].flatMap(([label, value]) =>
+        [h('dt', null, label), h('dd', null, value || '—')]));
     let close;
-    close = modal(item.name, h('div', { class: 'file-more-actions' }, actions.map(([label, action, danger]) =>
-      h('button', { class: `btn${danger ? ' danger' : ''}`, onclick: busy(async () => { close(); await action(); }) }, label))));
+    close = modal(item.name, h('div', null, properties,
+      canWrite() && !item.isSymlink && h('div', { class: 'file-more-actions' }, actions.map(([label, action, danger]) =>
+        h('button', { class: `btn${danger ? ' danger' : ''}`, onclick: busy(async () => { close(); await action(); }) }, label)))));
   }
 
   async function deleteEntry(item) {
@@ -321,9 +485,32 @@ export function renderServerFiles(main, ctx) {
     await reload();
   }
 
+  function fileRow(item) {
+    const kind = item.isSymlink ? '符号链接' : item.isDir ? '目录' : '文件';
+    const size = item.isDir ? '—' : fmtBytes(item.size);
+    const editable = canWrite() && !item.isSymlink;
+    return h('tr', null,
+      h('td', { class: 'file-name-cell' },
+        h('button', { class: 'btn link file-entry', title: item.name, onclick: busy(() => item.isDir ? navigate(item.path) : editFile(item)) },
+          h('span', { class: 'file-entry-name' }, item.name)),
+        h('span', { class: 'file-mobile-detail muted' }, item.isDir ? kind : `${kind} · ${size}`)),
+      h('td', { class: 'file-detail-column' }, kind),
+      h('td', { class: 'file-detail-column' }, size),
+      h('td', { class: 'mono file-detail-column' }, item.mode || '—'),
+      h('td', { class: 'file-detail-column' }, fmtTime(item.modTime)),
+      h('td', null, h('div', { class: 'actions file-row-actions' },
+        !item.isDir && h('button', { class: 'btn small', onclick: busy(() => editFile(item)) }, editable ? '编辑' : '查看'),
+        !item.isDir && h('a', { class: 'btn small', href: `${prefix}/download?${new URLSearchParams({ path: item.path })}`, download: item.name }, '下载'),
+        h('button', { class: 'btn small', onclick: () => moreActions(item) }, editable ? '更多' : '详情'))));
+  }
+
   async function reload() {
     const token = ++request;
+    const searchText = searchInput.value.trim();
+    const includeHidden = showHidden.checked;
+    directoryLoading = true;
     directoryReady = false;
+    drawClipboard();
     createFileButton.disabled = true;
     createDirectoryButton.disabled = true;
     uploadButton.disabled = true;
@@ -332,7 +519,7 @@ export function renderServerFiles(main, ctx) {
     fill(pages);
     status.textContent = '正在读取目录…';
     try {
-      const params = new URLSearchParams({ path: directory, page, q: searchInput.value.trim(), showHidden: showHidden.checked });
+      const params = new URLSearchParams({ path: directory, page, q: searchText, showHidden: includeHidden });
       const data = await api('GET', `${prefix}?${params}`);
       if (disposed || token !== request) return;
       directory = data.path || directory;
@@ -341,8 +528,10 @@ export function renderServerFiles(main, ctx) {
       pathInput.value = directory;
       if (location.hash.split('?')[0] === route) {
         const query = new URLSearchParams({ path: directory });
-        if (searchInput.value.trim()) query.set('q', searchInput.value.trim());
-        if (!showHidden.checked) query.set('showHidden', 'false');
+        if (searchText) query.set('q', searchText);
+        if (!includeHidden) query.set('showHidden', 'false');
+        if (page > 1) query.set('page', page);
+        ctx.rememberFileLocation?.(query.toString());
         history.replaceState(null, '', directory === '/' && query.size === 1 ? route : `${route}?${query}`);
       }
       directoryReady = true;
@@ -350,21 +539,15 @@ export function renderServerFiles(main, ctx) {
       createDirectoryButton.disabled = !canWrite();
       uploadButton.disabled = !canWrite() || uploading;
       drawFavorites();
+      drawClipboard();
       drawBreadcrumbs();
       status.textContent = `共 ${data.total || 0} 项`;
-      fill(list, data.items?.length ? h('table', null,
-        h('thead', null, h('tr', null, ['名称', '类型', '大小', '权限', '修改时间', '操作'].map((title) => h('th', null, title)))),
-        h('tbody', null, data.items.map((item) => h('tr', null,
-          h('td', null, h('button', { class: 'btn link server-file-path', onclick: busy(() => item.isDir ? navigate(item.path) : editFile(item)) }, item.name)),
-          h('td', null, item.isSymlink ? '符号链接' : item.isDir ? '目录' : '文件'),
-          h('td', null, item.isDir ? '-' : fmtBytes(item.size)),
-          h('td', { class: 'mono' }, item.mode || '-'),
-          h('td', null, fmtTime(item.modTime)),
-          h('td', null, h('div', { class: 'actions' },
-            !item.isDir && h('button', { class: 'btn small', onclick: busy(() => editFile(item)) }, canWrite() && !item.isSymlink ? '编辑' : '查看'),
-            !item.isDir && h('a', { class: 'btn small', href: `${prefix}/download?${new URLSearchParams({ path: item.path })}`, download: item.name }, '下载'),
-            canWrite() && !item.isSymlink && h('button', { class: 'btn small', onclick: () => moreActions(item) }, '更多')))))))
-        : h('div', { class: 'empty' }, '此目录为空'));
+      fill(list, data.items?.length ? h('table', { class: 'file-table' },
+        h('thead', null, h('tr', null, h('th', null, '名称'),
+          ['类型', '大小', '权限', '修改时间'].map((title) => h('th', { class: 'file-detail-column' }, title)), h('th', null, '操作'))),
+        h('tbody', null, data.items.map(fileRow)))
+        : h('div', { class: 'empty' }, searchText ? '没有符合搜索条件的文件' : '此目录为空',
+          canWrite() && h('div', { class: 'muted' }, '可将文件拖到此处上传')));
       const pageSize = data.pageSize || 100;
       fill(pages, h('button', { class: 'btn small', disabled: page <= 1, onclick: busy(async () => { page--; await reload(); }) }, '上一页'),
         h('span', { class: 'muted' }, `第 ${page} 页`),
@@ -374,31 +557,42 @@ export function renderServerFiles(main, ctx) {
       status.textContent = '目录读取失败';
       fill(list, h('div', { class: 'empty error', role: 'alert' }, error.message));
       fill(pages);
+    } finally {
+      if (!disposed && token === request) directoryLoading = false;
     }
   }
 
   fill(transfers, h('div', { class: 'toolbar' }, h('strong', null, '上传记录'), transferDestination,
     h('span', { class: 'spacer' }), stopButton), transferList);
   const body = h('div', { class: 'file-browser-main' },
-    h('form', { class: 'toolbar file-address-bar', onsubmit: busy(async (event) => {
+    h('form', { class: 'toolbar file-address-bar file-navigation', onsubmit: busy(async (event) => {
       event.preventDefault();
       await navigate(pathInput.value);
     }) }, h('button', { class: 'btn', type: 'button', onclick: busy(() => navigate(parentPath(directory))) }, '上一级'),
       pathInput, h('button', { class: 'btn', type: 'submit' }, '打开'),
       h('button', { class: 'btn', type: 'button', onclick: busy(reload) }, '刷新')),
     h('div', { class: 'toolbar' }, breadcrumbs, h('span', { class: 'spacer' }), canWrite() && favoriteButton),
-    h('div', { class: 'toolbar' }, canWrite() && uploadButton, canWrite() && fileInput,
+    h('div', { class: 'toolbar file-actions' }, canWrite() && uploadButton, canWrite() && fileInput,
       canWrite() && createFileButton, canWrite() && createDirectoryButton,
       h('span', { class: 'spacer' }),
-      h('form', { class: 'toolbar file-search', onsubmit: busy(async (event) => { event.preventDefault(); page = 1; await reload(); }) },
-        searchInput, h('button', { class: 'btn', type: 'submit' }, '搜索')),
+      h('form', { class: 'toolbar file-search', role: 'search', onsubmit: busy(async (event) => { event.preventDefault(); clearTimeout(searchTimer); searchTimer = null; page = 1; await reload(); }) },
+        searchInput, clearSearchButton),
       h('label', { class: 'file-hidden-toggle' }, showHidden, '显示隐藏文件')),
-    status, operationNotice, list, pages, transfers);
+    clipboardBar, transfers, operationNotice, status, dropZone, pages);
   fill(main, h('div', { class: 'file-browser' },
-    h('details', { class: 'card file-favorites', open: true }, h('summary', null, '目录收藏'), favoriteList, favoritesStatus), body));
+    h('details', { class: 'card file-favorites', open: window.matchMedia('(min-width: 681px)').matches }, h('summary', null, '目录收藏'), favoriteList, favoritesStatus), body));
   void reload();
   void loadFavorites();
-  return () => { disposed = true; request++; stopUpload = true; activeUpload?.abort(); };
+  return () => {
+    disposed = true;
+    request++;
+    stopUpload = true;
+    activeUpload?.abort();
+    clearTimeout(searchTimer);
+    clearTimeout(refreshTimer);
+    for (const timer of jobTimers) clearTimeout(timer);
+    jobTimers.clear();
+  };
 
 }
 

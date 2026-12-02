@@ -155,6 +155,8 @@ export const api = {
   base: (s, o) => request(s, 'GET', '/dashboard/base/all/all', undefined, o),
   settings: (s, o) => request(s, 'POST', '/core/settings/search', {}, o),
   containerStatus: (s, o) => request(s, 'GET', '/containers/status', undefined, o),
+  deviceInfo: (s, o) => request(s, 'POST', '/toolbox/device/base', {}, o),
+  syncTime: (s) => request(s, 'POST', '/toolbox/device/update/conf', { key: 'LocalTime', value: '' }, LONG),
 
   // ---- 面板升级 ----
   upgradeInfo: (s, o) => request(s, 'GET', '/core/settings/upgrade', undefined, { timeout: 30_000, ...o }),

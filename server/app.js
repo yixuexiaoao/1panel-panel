@@ -275,6 +275,56 @@ export function createApp(cfg, log = console.log) {
     return store.listServers().map(publicServer);
   });
 
+  // ---- 批量运维 ----
+  function inspectTargets(ids, inspect) {
+    return mapLimit(targetsOf(ids), cfg.concurrency, async (target) => {
+      try {
+        return { ...target, result: await inspect(target.serverId) };
+      } catch (error) {
+        return { ...target, error: error.message };
+      }
+    });
+  }
+
+  route('POST', '/api/maintenance/time/check', READ, ({ body }) => inspectTargets(body.serverIds, async (id) => {
+    const started = Date.now();
+    const info = await api.deviceInfo(panelOf(id), { timeout: cfg.requestTimeoutMs });
+    const elapsed = Date.now() - started;
+    const time = str(info?.localTime, 80);
+    // 使用数字 UTC 偏移，避免 1Panel 返回的时区缩写歧义。
+    const parts = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) \S+ ([+-]\d{2})(\d{2})$/.exec(time);
+    const stamp = parts ? Date.parse(`${parts[1]}T${parts[2]}${parts[3]}:${parts[4]}`) : NaN;
+    if (!Number.isFinite(stamp)) throw new Error('面板未返回可识别的系统时间');
+    return { time, timeZone: str(info.timeZone, 80), ntpSite: str(info.ntp, 255),
+      offsetSeconds: Math.round((stamp - (started + elapsed / 2)) / 1000) };
+  }));
+
+  route('POST', '/api/maintenance/resources', READ, ({ body }) => inspectTargets(body.serverIds, async (id) => {
+    const status = await poller.pollOne(mustServer(id));
+    if (status.state !== 'online') throw new Error(status.error || '服务器离线');
+    const disks = status.disks.map((disk) => disk.percent).filter(Number.isFinite);
+    return { cpu: status.cpu, memPercent: status.mem.percent, diskPercent: disks.length ? Math.max(...disks) : null, uptime: status.uptime };
+  }));
+
+  const syncingTime = new Set();
+  route('POST', '/api/maintenance/time/sync', WRITE, (ctx) => {
+    const job = startJob(ctx, { type: 'maintenance', title: '同步系统时间', concurrency: cfg.concurrency },
+      targetsOf(ctx.body.serverIds), async ({ serverId }) => {
+        if (syncingTime.has(serverId)) throw new Error('该服务器已有时间同步任务正在执行');
+        syncingTime.add(serverId);
+        try {
+          await api.syncTime(panelOf(serverId));
+          return '已使用面板配置的 NTP 同步系统时间';
+        } catch (error) {
+          if (error.network) throw new Error(`同步结果未确认，请先执行时钟巡检：${error.message}`);
+          throw error;
+        } finally {
+          syncingTime.delete(serverId);
+        }
+      });
+    return jobs.view(job);
+  });
+
   // ---- 面板升级 ----
   route('POST', '/api/upgrade', WRITE, (ctx) => {
     const channel = ctx.body.channel === 'latest' ? 'latest' : 'new';

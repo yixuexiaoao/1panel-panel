@@ -531,6 +531,49 @@ test('批量命令：无法观察运行结果及清理失败时，返回停用�
   assert.deepEqual(panel.state.cronjobs, []);
 });
 
+test('批量时钟巡检和同步：使用面板当前 NTP，逐台报告结果', async () => {
+  const [server] = (await call('GET', '/api/servers')).json.data;
+  const second = createMockPanel({ apiKey: API_KEY });
+  const url = await second.listen();
+  let secondId;
+  try {
+    const added = await call('POST', '/api/servers', { name: 'NTP 故障机', url, apiKey: API_KEY });
+    assert.equal(added.status, 200);
+    secondId = added.json.data.id;
+    second.state.clock.syncError = 'NTP 服务不可达';
+    panel.state.clock.offsetMs = 12_000;
+    assert.equal((await call('POST', '/api/maintenance/time/sync', { serverIds: [] })).status, 400);
+    assert.equal((await call('POST', '/api/maintenance/time/sync', { serverIds: [server.id] }, { headers: { 'X-Requested-With': '' } })).status, 403);
+    const body = { serverIds: [server.id, secondId, server.id] };
+    const check = () => call('POST', '/api/maintenance/time/check', body);
+    const sampled = (await check()).json.data;
+    assert.equal(sampled.length, 2);
+    assert.equal(sampled[0].result.timeZone, 'Asia/Shanghai');
+    assert.equal(sampled[0].result.ntpSite, 'pool.ntp.org');
+    assert.ok(Math.abs(sampled[0].result.offsetSeconds - 12) <= 2);
+    const reply = await call('POST', '/api/maintenance/time/sync', body);
+    assert.equal(reply.status, 200);
+    const job = await waitJob(reply.json.data.id);
+    assert.deepEqual(job.items.map((item) => item.status), ['success', 'failed']);
+    assert.match(job.items[1].message, /NTP 服务不可达/);
+    assert.ok(Math.abs((await check()).json.data[0].result.offsetSeconds) <= 2);
+    assert.equal(panel.state.calls.filter((item) => item.key === 'POST /toolbox/device/update/conf').length, 1);
+    const audit = (await call('GET', '/api/audit')).json.data;
+    assert.ok(audit.some((entry) => entry.action === '同步系统时间（完成）' && entry.detail === '成功 1 / 失败 1'));
+    second.state.auth.ipAllowed = false;
+    const after = (await check()).json.data;
+    assert.ok(after[0].result);
+    assert.match(after[1].error, /白名单/);
+    const resources = await call('POST', '/api/maintenance/resources', body);
+    assert.equal(resources.status, 200);
+    assert.deepEqual(resources.json.data[0].result, { cpu: 12.5, memPercent: 25, diskPercent: 40, uptime: 90000 });
+    assert.match(resources.json.data[1].error, /白名单/);
+  } finally {
+    if (secondId) await call('DELETE', `/api/servers/${secondId}`);
+    await second.close();
+  }
+});
+
 test('只读模式：可查看和刷新，变更操作被拒绝', async () => {
   await app.close();
   app = makeApp({ readOnly: true });
@@ -538,6 +581,9 @@ test('只读模式：可查看和刷新，变更操作被拒绝', async () => {
   const login = await call('POST', '/api/login', { username: 'admin', password: PASSWORD }, { auth: false });
   cookie = login.res.headers.get('set-cookie').split(';')[0];
   const servers = (await call('GET', '/api/servers')).json.data;
+  assert.equal((await call('POST', '/api/maintenance/time/check', { serverIds: [servers[0].id] })).status, 200);
+  assert.equal((await call('POST', '/api/maintenance/resources', { serverIds: [servers[0].id] })).status, 200);
+  assert.equal((await call('POST', '/api/maintenance/time/sync', { serverIds: [servers[0].id] })).status, 403);
   assert.equal(servers.length, 1, '重启后服务器记录应保留');
   assert.equal((await call('POST', '/api/refresh', {})).status, 200);
   assert.equal((await call('POST', '/api/upgrade', { serverIds: [servers[0].id] })).status, 403);

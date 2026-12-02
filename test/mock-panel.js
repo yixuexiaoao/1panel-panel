@@ -27,6 +27,7 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
   const state = {
     version,
     newVersion,
+    clock: { offsetMs: 12_000, syncError: '' },
     auth: { enabled: true, ipAllowed: true, clockOffsetSec: 0, html: false },
     calls: [],
     containers: [
@@ -111,6 +112,15 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
           });
         case 'POST /core/settings/search':
           return ok(res, { systemVersion: state.version, edition: 'oss' });
+        case 'POST /toolbox/device/base': {
+          const time = new Date(Date.now() + state.clock.offsetMs + 8 * 3600_000).toISOString();
+          return ok(res, { localTime: time.slice(0, 19).replace('T', ' ') + ' CST +0800', timeZone: 'Asia/Shanghai', ntp: 'pool.ntp.org' });
+        }
+        case 'POST /toolbox/device/update/conf':
+          if (body.key !== 'LocalTime' || body.value !== '') return fail(res, 400, 'unexpected device setting');
+          if (state.clock.syncError) return fail(res, 500, state.clock.syncError);
+          state.clock.offsetMs = 0;
+          return ok(res);
         case 'GET /containers/status':
           return ok(res, {
             running: state.containers.filter((c) => c.state === 'running').length,
