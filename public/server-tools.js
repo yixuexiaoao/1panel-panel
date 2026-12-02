@@ -30,6 +30,8 @@ export function renderServerFiles(main, ctx) {
   let disposed = false;
   let directoryReady = false;
   let directoryLoading = false;
+  const visited = [];
+  let visitedIndex = -1;
   const pathInput = h('input', { class: 'file-address', type: 'text', value: directory, 'aria-label': '目录路径', placeholder: '/绝对路径' });
   const searchInput = h('input', { type: 'search', value: initialQuery.get('q') || '', placeholder: '搜索当前目录', 'aria-label': '搜索当前目录', oninput: () => {
     clearTimeout(searchTimer);
@@ -66,8 +68,14 @@ export function renderServerFiles(main, ctx) {
   const pages = h('div', { class: 'toolbar server-file-pagination' });
   const status = h('div', { class: 'muted', role: 'status' });
   const operationNotice = h('div', { class: 'file-operation-notice file-operation-list', role: 'status' });
-  const createFileButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: () => createEntry(false) }, '新建文件');
-  const createDirectoryButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: () => createEntry(true) }, '新建目录');
+  const createButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: createEntry }, '新建…');
+  const backButton = h('button', { class: 'btn small', type: 'button', title: '后退', 'aria-label': '后退', disabled: true,
+    onclick: () => navigate(visited[visitedIndex - 1], visitedIndex - 1).catch((error) => toast(error.message, true)) }, '←');
+  const forwardButton = h('button', { class: 'btn small', type: 'button', title: '前进', 'aria-label': '前进', disabled: true,
+    onclick: () => navigate(visited[visitedIndex + 1], visitedIndex + 1).catch((error) => toast(error.message, true)) }, '→');
+  const parentButton = h('button', { class: 'btn small', type: 'button', title: '上一级', 'aria-label': '上一级',
+    onclick: () => navigate(parentPath(directory)).catch((error) => toast(error.message, true)) }, '↑');
+  const editPathButton = h('button', { class: 'btn small', type: 'button', onclick: () => showPathInput(true) }, '输入路径');
 
   function drawClipboard() {
     clipboardBar.hidden = !clipboard;
@@ -248,7 +256,10 @@ export function renderServerFiles(main, ctx) {
     fileInput.value = '';
     if (!disposed) {
       uploadButton.disabled = !directoryReady;
-      if (directory === destination) await reload();
+      if (directory === destination) {
+        if (directoryLoading || searchTimer) queueDirectoryRefresh([destination]);
+        else await reload();
+      }
       drawClipboard();
       toast(`上传完成：${completed} / ${files.length} 个文件成功`);
     }
@@ -256,23 +267,41 @@ export function renderServerFiles(main, ctx) {
 
   function drawBreadcrumbs() {
     let current = '';
-    fill(breadcrumbs, h('button', { class: 'btn link', onclick: busy(() => navigate('/')) }, '/'),
-      directory.split('/').filter(Boolean).map((part) => {
+    const parts = directory.split('/').filter(Boolean);
+    fill(breadcrumbs, parts.length ? h('button', { class: 'btn link', title: '根目录', onclick: busy(() => navigate('/')) }, '/')
+      : h('span', { class: 'file-current-directory', 'aria-current': 'location' }, '/'),
+      parts.flatMap((part, index) => {
         current += `/${part}`;
         const destination = current;
-        return h('button', { class: 'btn link', onclick: busy(() => navigate(destination)) }, part);
+        return [h('span', { class: 'file-path-separator', 'aria-hidden': 'true' }, '›'), index === parts.length - 1
+          ? h('span', { class: 'file-current-directory', title: directory, 'aria-current': 'location' }, part)
+          : h('button', { class: 'btn link', title: destination, onclick: busy(() => navigate(destination)) }, part)];
       }));
+    breadcrumbs.scrollLeft = breadcrumbs.scrollWidth;
   }
 
-  async function navigate(value) {
-    if (!value.startsWith('/') || value.includes('\0')) throw new Error('请输入以 / 开头的绝对目录路径');
+  function syncNavigation() {
+    backButton.disabled = directoryLoading || visitedIndex <= 0;
+    forwardButton.disabled = directoryLoading || visitedIndex >= visited.length - 1;
+    parentButton.disabled = directoryLoading || directory === '/';
+  }
+
+  function showPathInput(show) {
+    locationBar.hidden = show;
+    addressForm.hidden = !show;
+    if (show) {
+      pathInput.value = directory;
+      pathInput.focus();
+      pathInput.select();
+    } else editPathButton.focus();
+  }
+
+  async function navigate(value, historyPosition = null) {
+    if (typeof value !== 'string' || !value.startsWith('/') || value.includes('\0')) throw new Error('请输入以 / 开头的绝对目录路径');
     clearTimeout(searchTimer);
     searchTimer = null;
-    if (value !== directory) { searchInput.value = ''; clearSearchButton.hidden = true; }
-    directory = value.replace(/\/+$/, '') || '/';
-    page = 1;
-    pathInput.value = directory;
-    await reload();
+    const destination = value.replace(/\/+$/, '') || '/';
+    if (await reload({ destination, historyPosition }) && !addressForm.hidden) showPathInput(false);
   }
 
   async function editFile(item) {
@@ -303,16 +332,18 @@ export function renderServerFiles(main, ctx) {
     } }] : [], { wide: true });
   }
 
-  function createEntry(isDir) {
-    if (!directoryReady || disposed) return;
+  function createEntry() {
+    if (!canWrite() || !directoryReady || disposed) return;
     const folder = directory;
     const name = h('input', { type: 'text', required: true, autocomplete: 'off' });
-    modal(isDir ? '新建目录' : '新建文件', h('div', null,
-      h('p', { class: 'muted server-file-path' }, folder), field('名称', name)),
+    const kind = h('select', null, h('option', { value: 'directory' }, '目录'), h('option', { value: 'file' }, '文件'));
+    modal('新建文件或目录', h('div', null,
+      h('p', { class: 'muted server-file-path' }, folder), field('名称', name), field('类型', kind)),
     [{ label: '创建', onClick: async () => {
+      const isDir = kind.value === 'directory';
       await api('POST', `${prefix}/create`, { path: joinPath(folder, entryName(name.value)), isDir });
       toast(isDir ? '目录已创建' : '文件已创建');
-      await reload();
+      if (!disposed && directory === folder) await reload();
     } }]);
   }
 
@@ -504,28 +535,41 @@ export function renderServerFiles(main, ctx) {
         h('button', { class: 'btn small', onclick: () => moreActions(item) }, editable ? '更多' : '详情'))));
   }
 
-  async function reload() {
+  async function reload({ destination = directory, historyPosition = null } = {}) {
     const token = ++request;
-    const searchText = searchInput.value.trim();
+    const changedDirectory = destination !== directory;
+    const searchText = changedDirectory ? '' : searchInput.value.trim();
     const includeHidden = showHidden.checked;
+    const requestedPage = changedDirectory ? 1 : page;
     directoryLoading = true;
     directoryReady = false;
+    syncNavigation();
     drawClipboard();
-    createFileButton.disabled = true;
-    createDirectoryButton.disabled = true;
+    createButton.disabled = true;
     uploadButton.disabled = true;
     favoriteButton.disabled = true;
     fill(list, h('div', { class: 'empty' }, '正在读取目录…'));
     fill(pages);
     status.textContent = '正在读取目录…';
     try {
-      const params = new URLSearchParams({ path: directory, page, q: searchText, showHidden: includeHidden });
+      const params = new URLSearchParams({ path: destination, page: requestedPage, q: searchText, showHidden: includeHidden });
       const data = await api('GET', `${prefix}?${params}`);
-      if (disposed || token !== request) return;
-      directory = data.path || directory;
+      if (disposed || token !== request) return false;
+      directory = data.path || destination;
+      if (historyPosition !== null) {
+        visitedIndex = historyPosition;
+        visited[visitedIndex] = directory;
+      } else if (visited[visitedIndex] !== directory) {
+        visited.splice(visitedIndex + 1, visited.length, directory);
+        if (visited.length > 40) visited.shift();
+        visitedIndex = visited.length - 1;
+      }
+      if (changedDirectory) {
+        searchInput.value = '';
+        clearSearchButton.hidden = true;
+      }
       uploadMaxBytes = data.uploadMaxBytes || uploadMaxBytes;
-      page = data.page || page;
-      pathInput.value = directory;
+      page = data.page || requestedPage;
       if (location.hash.split('?')[0] === route) {
         const query = new URLSearchParams({ path: directory });
         if (searchText) query.set('q', searchText);
@@ -535,8 +579,7 @@ export function renderServerFiles(main, ctx) {
         history.replaceState(null, '', directory === '/' && query.size === 1 ? route : `${route}?${query}`);
       }
       directoryReady = true;
-      createFileButton.disabled = !canWrite();
-      createDirectoryButton.disabled = !canWrite();
+      createButton.disabled = !canWrite();
       uploadButton.disabled = !canWrite() || uploading;
       drawFavorites();
       drawClipboard();
@@ -552,28 +595,34 @@ export function renderServerFiles(main, ctx) {
       fill(pages, h('button', { class: 'btn small', disabled: page <= 1, onclick: busy(async () => { page--; await reload(); }) }, '上一页'),
         h('span', { class: 'muted' }, `第 ${page} 页`),
         h('button', { class: 'btn small', disabled: page * pageSize >= data.total, onclick: busy(async () => { page++; await reload(); }) }, '下一页'));
+      return true;
     } catch (error) {
-      if (disposed || token !== request) return;
+      if (disposed || token !== request) return false;
       status.textContent = '目录读取失败';
-      fill(list, h('div', { class: 'empty error', role: 'alert' }, error.message));
+      fill(list, h('div', { class: 'empty' }, h('p', { class: 'error', role: 'alert' }, error.message),
+        h('button', { class: 'btn small', onclick: busy(() => navigate(destination, historyPosition)) }, '重试')));
       fill(pages);
+      return false;
     } finally {
-      if (!disposed && token === request) directoryLoading = false;
+      if (!disposed && token === request) { directoryLoading = false; syncNavigation(); }
     }
   }
 
   fill(transfers, h('div', { class: 'toolbar' }, h('strong', null, '上传记录'), transferDestination,
     h('span', { class: 'spacer' }), stopButton), transferList);
-  const body = h('div', { class: 'file-browser-main' },
-    h('form', { class: 'toolbar file-address-bar file-navigation', onsubmit: busy(async (event) => {
+  const locationBar = h('div', { class: 'file-location-bar' }, breadcrumbs, editPathButton);
+  const addressForm = h('form', { class: 'file-location-bar', hidden: true, onkeydown: (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); showPathInput(false); }
+  }, onsubmit: busy(async (event) => {
       event.preventDefault();
       await navigate(pathInput.value);
-    }) }, h('button', { class: 'btn', type: 'button', onclick: busy(() => navigate(parentPath(directory))) }, '上一级'),
-      pathInput, h('button', { class: 'btn', type: 'submit' }, '打开'),
-      h('button', { class: 'btn', type: 'button', onclick: busy(reload) }, '刷新')),
-    h('div', { class: 'toolbar' }, breadcrumbs, h('span', { class: 'spacer' }), canWrite() && favoriteButton),
+  }) }, pathInput, h('button', { class: 'btn small', type: 'submit' }, '打开'),
+    h('button', { class: 'btn small', type: 'button', onclick: () => showPathInput(false) }, '取消'));
+  const body = h('div', { class: 'file-browser-main' },
+    h('div', { class: 'file-navigation' }, h('div', { class: 'file-history-buttons' }, backButton, forwardButton, parentButton),
+      locationBar, addressForm, h('button', { class: 'btn small', type: 'button', onclick: busy(() => reload()) }, '刷新')),
     h('div', { class: 'toolbar file-actions' }, canWrite() && uploadButton, canWrite() && fileInput,
-      canWrite() && createFileButton, canWrite() && createDirectoryButton,
+      canWrite() && createButton, canWrite() && favoriteButton,
       h('span', { class: 'spacer' }),
       h('form', { class: 'toolbar file-search', role: 'search', onsubmit: busy(async (event) => { event.preventDefault(); clearTimeout(searchTimer); searchTimer = null; page = 1; await reload(); }) },
         searchInput, clearSearchButton),
@@ -581,6 +630,7 @@ export function renderServerFiles(main, ctx) {
     clipboardBar, transfers, operationNotice, status, dropZone, pages);
   fill(main, h('div', { class: 'file-browser' },
     h('details', { class: 'card file-favorites', open: window.matchMedia('(min-width: 681px)').matches }, h('summary', null, '目录收藏'), favoriteList, favoritesStatus), body));
+  drawBreadcrumbs();
   void reload();
   void loadFavorites();
   return () => {

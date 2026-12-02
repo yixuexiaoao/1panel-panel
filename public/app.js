@@ -8,6 +8,8 @@ const state = {
   selected: new Set(),
   filter: { q: '', group: '', status: '' },
   fileLocations: new Map(),
+  containerFilters: new Map(),
+  containerScope: 'all',
   jobExpanded: new Set(),
   jobFilter: 'all',
   timer: null,
@@ -87,7 +89,7 @@ function modal(title, body, buttons = [], { wide = false } = {}) {
     if (e.key === 'Escape') { e.preventDefault(); close(); }
     if (e.key !== 'Tab') return;
     const controls = [...overlay.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]')]
-      .filter((el) => !el.disabled && el.getClientRects().length);
+      .filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
     const first = controls[0];
     const last = controls.at(-1);
     if (!first) return;
@@ -202,6 +204,8 @@ function renderLogin() {
   state.servers = [];
   state.selected.clear();
   state.fileLocations.clear();
+  state.containerFilters.clear();
+  state.containerScope = 'all';
   state.jobExpanded.clear();
   state.jobFilter = 'all';
   state.filter = { q: '', group: '', status: '' };
@@ -493,19 +497,24 @@ async function viewServer(main, serverId, selectedTab) {
     const tab = tabs.some(([id]) => id === selectedTab) ? selectedTab : 'overview';
     const status = server.status;
     const content = h('section', { class: 'server-content', 'aria-label': `${server.name} ${tabs.find(([id]) => id === tab)[1]}` });
+    const moreActions = () => {
+      const close = modal(`${server.name} · 服务器操作`, h('div', { class: 'server-more-actions' },
+        h('button', { class: 'btn', onclick: busy(async () => { close(); await openServerSwitcher(); }) }, '切换服务器'),
+        h('button', { class: 'btn', onclick: () => { close(); maintenanceDialog([server]); } }, '服务器运维'),
+        h('a', { class: 'btn', href: server.url, target: '_blank', rel: 'noopener noreferrer' }, '打开原面板 ↗')));
+    };
     fill(main,
       h('div', { class: 'server-header' },
         h('div', null,
           h('a', { class: 'back-link', href: '#/servers' }, '← 服务器列表'),
           h('h1', null, server.name, ' ', h('span', { class: `badge ${status.state === 'online' ? 'ok' : status.state === 'offline' ? 'bad' : ''}` }, status.state === 'online' ? '在线' : status.state === 'offline' ? '离线' : '待检查')),
           h('div', { class: 'muted' }, [server.group, server.url, status.version].filter(Boolean).join(' · '))),
-        h('div', { class: 'toolbar' },
-          h('button', { class: 'btn', onclick: () => maintenanceDialog([server]) }, '运维'),
+        h('div', { class: 'toolbar server-header-actions' },
           h('button', { class: 'btn', onclick: busy(async () => {
             await api('POST', `/api/servers/${server.id}/refresh`);
             if (main.isConnected) renderShell();
-          }) }, '刷新状态'),
-          h('a', { class: 'btn', href: server.url, target: '_blank', rel: 'noopener noreferrer' }, '打开原面板 ↗'))),
+          }) }, '刷新'),
+          h('button', { class: 'btn', 'aria-label': `${server.name} 更多服务器操作`, onclick: moreActions }, '更多'))),
       status.error && h('div', { class: 'banner', role: 'status' }, status.error),
       h('nav', { class: 'server-tabs', 'aria-label': '单机管理' }, tabs.map(([id, label]) =>
         h('a', { href: serverHref(server.id, id), class: id === tab ? 'active' : '', 'aria-current': id === tab ? 'page' : null }, label))),
@@ -796,144 +805,268 @@ function viewServers(main) {
 
 // ---------- 容器 ----------
 const STATE_BADGE = { running: 'ok', exited: 'bad', dead: 'bad', paused: 'warn', restarting: 'warn', created: '' };
+const STATE_LABEL = { running: '运行中', exited: '已停止', dead: '异常退出', paused: '已暂停', restarting: '重启中', created: '已创建', removing: '删除中' };
 
 function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
   if (!server) main.append(pageHeading('容器与编排', '', h('a', { class: 'btn', href: '#/maintenance' }, '返回运维中心')));
   let tab = initialTab;
+  let scope = server?.id || state.containerScope;
   let groups = [];
   let requestVersion = 0;
-  const picked = new Map(); // `${serverId}\n${name}` -> { serverId, name }
-  const preset = server?.id || 'all';
-
-  const serverSel = h('select', { 'aria-label': '服务器', hidden: !!server, onchange: () => reload() });
+  let ready = false;
+  let searchTimer = null;
+  state.cleanup = () => { clearTimeout(searchTimer); requestVersion++; };
+  const picked = new Map();
+  const boxes = new Map();
+  const visibleContainers = new Map();
+  const filterKey = () => `${scope}:${tab}`;
+  const serverSel = h('select', { 'aria-label': '服务器', hidden: !!server, onchange: () => {
+    rememberFilters();
+    scope = serverSel.value;
+    state.containerScope = scope;
+    restoreFilters();
+    reload();
+  } });
   const stateSel = h('select', { 'aria-label': '状态', hidden: tab !== 'containers', onchange: () => reload() },
     [['all', '全部状态'], ['running', '运行中'], ['exited', '已停止'], ['paused', '已暂停'], ['restarting', '重启中'], ['created', '已创建']]
-      .map(([v, l]) => h('option', { value: v }, l)));
-  const search = h('input', { type: 'search', placeholder: '按名称搜索', onkeydown: (e) => e.key === 'Enter' && reload() });
+      .map(([value, label]) => h('option', { value }, label)));
+  const search = h('input', { type: 'search', 'aria-label': '按名称搜索容器或编排', placeholder: '按名称搜索',
+    oninput: scheduleSearch, oncompositionend: scheduleSearch });
   const tabsEl = h('div', { class: 'tabs', hidden: !!server });
-  const batchEl = h('span');
+  const batchEl = h('div', { class: 'toolbar container-selection' });
   const listEl = h('div', { class: 'card' });
+  const selectionLabel = h('span', { class: 'muted', role: 'status' });
+  const batchActions = h('span', { class: 'toolbar' });
+  const allBox = h('input', { type: 'checkbox', 'aria-label': '选择当前结果全部容器', onchange: () => {
+    if (!ready) return;
+    for (const [key, value] of visibleContainers) allBox.checked ? picked.set(key, value) : picked.delete(key);
+    syncSelection();
+  } });
+  const clearSelection = h('button', { class: 'btn small', hidden: true, onclick: () => { picked.clear(); syncSelection(); } }, '取消选择');
+  const clearFilters = h('button', { type: 'button', class: 'btn link', onclick: () => {
+    search.value = '';
+    stateSel.value = 'all';
+    reload();
+    search.focus();
+  } }, '清除筛选');
   const deployButton = h('button', { class: 'btn primary', hidden: tab !== 'composes', onclick: () => composeDialog() }, '部署 Compose');
   const createButton = h('button', { class: 'btn primary', hidden: tab !== 'containers', onclick: () => createDialog() }, '创建容器');
-
   main.append(
     tabsEl,
-    h('div', { class: 'toolbar' },
-      serverSel, stateSel, search, h('button', { class: 'btn', onclick: () => reload() }, '查询'), batchEl,
+    h('div', { class: 'toolbar container-actions', hidden: !canWrite() },
       h('span', { class: 'spacer' }),
       canWrite() && h('button', { class: 'btn', onclick: () => pullDialog() }, '拉取镜像'),
-      canWrite() && deployButton,
-      canWrite() && createButton),
+      canWrite() && deployButton, canWrite() && createButton),
+    h('form', { class: 'toolbar container-filters', onsubmit: (event) => { event.preventDefault(); reload(); } },
+      serverSel, stateSel, search, h('button', { type: 'submit', class: 'btn' }, '搜索'), clearFilters,
+      h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn', onclick: () => reload() }, '刷新列表')),
+    fill(batchEl, selectionLabel, h('span', { class: 'spacer' }), batchActions, clearSelection),
     listEl);
+
+  function rememberFilters() {
+    state.containerFilters.set(filterKey(), { name: search.value, status: stateSel.value });
+    clearFilters.hidden = !search.value && stateSel.value === 'all';
+  }
+
+  function scheduleSearch(event) {
+    rememberFilters();
+    invalidate('正在筛选…');
+    clearTimeout(searchTimer);
+    if (!event.isComposing) searchTimer = setTimeout(reload, 300);
+  }
+
+  function restoreFilters() {
+    const filter = state.containerFilters.get(filterKey());
+    search.value = filter?.name || '';
+    stateSel.value = filter?.status || 'all';
+    stateSel.hidden = tab !== 'containers';
+    clearFilters.hidden = !search.value && stateSel.value === 'all';
+  }
 
   function drawTabs() {
     deployButton.hidden = tab !== 'composes';
     createButton.hidden = tab !== 'containers';
     fill(tabsEl, [['containers', '容器'], ['composes', 'Compose 编排']].map(([id, label]) =>
-      h('button', { class: id === tab ? 'active' : '', onclick: () => { tab = id; stateSel.hidden = id !== 'containers'; picked.clear(); drawTabs(); reload(); } }, label)));
+      h('button', { class: id === tab ? 'active' : '', 'aria-current': id === tab ? 'page' : null, onclick: () => {
+        rememberFilters();
+        tab = id;
+        restoreFilters();
+        drawTabs();
+        reload();
+      } }, label)));
+  }
+
+  function invalidate(message) {
+    requestVersion++;
+    ready = false;
+    groups = [];
+    picked.clear();
+    boxes.clear();
+    visibleContainers.clear();
+    syncSelection();
+    fill(listEl, h('div', { class: 'empty' }, message));
   }
 
   async function reload() {
-    const version = ++requestVersion;
-    picked.clear();
-    fill(batchEl);
-    fill(listEl, h('div', { class: 'empty' }, '加载中…'));
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    if (!main.isConnected) return;
+    rememberFilters();
+    invalidate('加载中…');
+    const version = requestVersion;
     try {
-      const q = new URLSearchParams({ server: server?.id || serverSel.value || 'all', name: search.value.trim() });
-      if (tab === 'containers') q.set('state', stateSel.value);
-      const result = await api('GET', `/api/${tab}?${q}`);
+      const query = new URLSearchParams({ server: scope, name: search.value.trim() });
+      if (tab === 'containers') query.set('state', stateSel.value);
+      const result = await api('GET', `/api/${tab}?${query}`);
       if (!main.isConnected || version !== requestVersion) return;
       groups = result;
+      ready = true;
       draw();
-    } catch (e) {
-      if (main.isConnected && version === requestVersion) fill(listEl, h('div', { class: 'empty' }, e.message));
+    } catch (error) {
+      if (main.isConnected && version === requestVersion) {
+        selectionLabel.textContent = '查询失败，请刷新列表后选择容器';
+        fill(listEl, h('div', { class: 'empty', role: 'status' }, error.message));
+      }
     }
   }
 
   function draw() {
-    drawBatch();
-    const errors = groups.filter((g) => g.error);
-    const rows = groups.flatMap((g) => g.items.map((it) => (tab === 'containers' ? containerRow(g, it) : composeRow(g, it))));
+    boxes.clear();
+    visibleContainers.clear();
+    const errors = groups.filter((group) => group.error);
+    const rows = groups.flatMap((group) => (group.items || []).map((item) => tab === 'containers' ? containerRow(group, item) : composeRow(group, item)));
     const head = tab === 'containers'
-      ? ['', '服务器', '名称', '镜像', '状态', '端口', '运行时长', '来源', '']
-      : ['服务器', '名称', '容器', '路径', '创建时间', ''];
-    fill(listEl, 
-      errors.length ? h('div', { class: 'banner', style: { margin: '12px' } }, errors.map((g) => h('div', null, `${g.serverName}：${g.error}`))) : null,
-      h('table', null,
-        h('thead', null, h('tr', null, head.map((t) => h('th', null, t)))),
-        h('tbody', null, rows.length ? rows : h('tr', null, h('td', { colSpan: head.length, class: 'empty' }, '没有数据')))));
+      ? [...(canWrite() ? [allBox] : []), ...(!server ? ['服务器'] : []), '名称', '镜像', '状态', '端口', '运行时长', '来源', '操作']
+      : [...(!server ? ['服务器'] : []), '名称', '容器', '路径', '创建时间', '操作'];
+    fill(listEl,
+      errors.length > 0 && h('div', { class: 'banner' }, errors.map((group) => h('div', null, `${group.serverName}：${group.error}`))),
+      h('table', { class: 'container-table' },
+        h('thead', null, h('tr', null, head.map((label) => h('th', {
+          class: ['服务器', '镜像', '端口', '运行时长', '来源', '路径', '创建时间'].includes(label) ? 'container-detail-column' : null,
+        }, label)))),
+        h('tbody', null, rows.length ? rows : h('tr', null, h('td', { colSpan: head.length, class: 'empty' }, '没有符合当前筛选的结果')))));
+    syncSelection();
   }
 
-  function drawBatch() {
-    if (tab !== 'containers' || !canWrite() || !picked.size) return fill(batchEl);
+  function syncSelection() {
+    for (const key of picked.keys()) if (!visibleContainers.has(key)) picked.delete(key);
+    for (const [key, box] of boxes) box.checked = picked.has(key);
+    allBox.disabled = !ready || boxes.size === 0;
+    allBox.checked = boxes.size > 0 && picked.size === boxes.size;
+    allBox.indeterminate = picked.size > 0 && !allBox.checked;
+    batchEl.hidden = tab !== 'containers' || !canWrite();
+    clearSelection.hidden = picked.size === 0;
+    selectionLabel.textContent = !ready ? '等待查询结果' : `已选择 ${picked.size} / ${boxes.size} 个当前结果`;
     const targets = () => {
-      const by = new Map();
-      for (const p of picked.values()) by.set(p.serverId, [...(by.get(p.serverId) || []), p.name]);
-      return [...by].map(([serverId, names]) => ({ serverId, names }));
+      const byServer = new Map();
+      for (const [key, value] of picked) {
+        if (visibleContainers.has(key)) byServer.set(value.serverId, [...(byServer.get(value.serverId) || []), value.name]);
+      }
+      return [...byServer].map(([serverId, names]) => ({ serverId, names }));
     };
-    fill(batchEl, 
-      h('span', { class: 'muted' }, `已选 ${picked.size} 个：`),
-      [['start', '启动'], ['stop', '停止'], ['restart', '重启']].map(([op, label]) =>
-        h('button', { class: 'btn small', onclick: busy(() => operate(targets(), op, `${picked.size} 个容器`)) }, label)));
+    fill(batchActions, picked.size > 0 && [['start', '启动'], ['stop', '停止'], ['restart', '重启']].map(([operation, label]) =>
+      h('button', { class: 'btn small', onclick: busy(() => operate(targets(), operation, `${picked.size} 个容器`)) }, label)));
+  }
+
+  function validTargets(targets) {
+    return ready && main.isConnected && targets.length > 0 && targets.every((target) => target.names.length > 0 &&
+      target.names.every((name) => visibleContainers.has(`${target.serverId}\n${name}`)));
   }
 
   async function operate(targets, operation, what) {
+    if (!validTargets(targets)) throw new Error('当前结果已变化，请重新选择容器');
     const risky = ['stop', 'restart', 'kill', 'remove'].includes(operation);
-    const LABEL = { start: '启动', stop: '停止', restart: '重启', remove: '删除' };
-    if (risky && !(await confirmDialog(`${LABEL[operation]}容器`,
-      operation === 'remove' ? `确定删除 ${what} 吗？容器内未挂载到主机的数据会丢失，且无法恢复。` : `确定${LABEL[operation]} ${what} 吗？`,
-      { danger: operation === 'remove', label: LABEL[operation] }))) return;
+    const labels = { start: '启动', stop: '停止', restart: '重启', remove: '删除' };
+    if (risky && !(await confirmDialog(`${labels[operation]}容器`,
+      operation === 'remove' ? `确定删除 ${what} 吗？容器内未挂载到主机的数据会丢失，且无法恢复。` : `确定${labels[operation]} ${what} 吗？`,
+      { danger: operation === 'remove', label: labels[operation] }))) return;
+    if (!validTargets(targets)) throw new Error('当前结果已变化，请重新选择容器');
     showJob(await api('POST', '/api/containers/operate', { targets, operation }));
     await reload();
   }
 
-  function containerRow(g, c) {
-    const key = `${g.serverId}\n${c.name}`;
-    const one = [{ serverId: g.serverId, names: [c.name] }];
-    const box = h('input', {
-      type: 'checkbox', 'aria-label': `选择 ${c.name}`,
-      onchange: () => { box.checked ? picked.set(key, { serverId: g.serverId, name: c.name }) : picked.delete(key); drawBatch(); },
-    });
-    const running = c.state === 'running';
-    return h('tr', null,
-      h('td', null, canWrite() && box),
-      h('td', null, server ? g.serverName : h('a', { href: serverHref(g.serverId, 'containers') }, g.serverName)),
-      h('td', null, c.name),
-      h('td', { class: 'wrap mono', title: c.imageName }, c.imageName),
-      h('td', null, h('span', { class: `badge ${STATE_BADGE[c.state] ?? ''}` }, c.state)),
-      h('td', { class: 'wrap mono', title: (c.ports || []).join('\n') }, (c.ports || []).join(', ') || '-'),
-      h('td', { class: 'num' }, c.runTime || '-'),
-      h('td', null, c.isFromApp ? h('span', { class: 'badge', title: c.appInstallName || c.appName }, '应用商店') : c.isFromCompose ? h('span', { class: 'badge' }, 'Compose') : h('span', { class: 'muted' }, '独立')),
-      h('td', { class: 'actions' }, canWrite() && [
-        running
-          ? h('button', { class: 'btn link', onclick: busy(() => operate(one, 'stop', c.name)) }, '停止')
-          : h('button', { class: 'btn link', onclick: busy(() => operate(one, 'start', c.name)) }, '启动'),
-        h('button', { class: 'btn link', onclick: busy(() => operate(one, 'restart', c.name)) }, '重启'),
-        h('button', { class: 'btn link', onclick: () => upgradeContainerDialog(g, c) }, '升级'),
-        !c.isFromApp && !c.isFromCompose && h('button', { class: 'btn link', onclick: busy(() =>
-          openContainerSettings({ api, h, field, check, modal, toast, showJob, isActive: () => main.isConnected }, g, c, reload)) }, '编辑设置'),
-        h('button', { class: 'btn link danger', onclick: busy(() => operate(one, 'remove', c.name)) }, '删除'),
+  function containerMore(group, container) {
+    const target = [{ serverId: group.serverId, names: [container.name] }];
+    const source = container.isFromApp ? `应用商店${container.appInstallName || container.appName ? ` · ${container.appInstallName || container.appName}` : ''}`
+      : container.isFromCompose ? 'Compose 编排' : '独立容器';
+    const close = modal(`${container.name} · ${canWrite() ? '更多操作' : '详情'}`, h('div', { class: 'server-more-actions row-more-actions' },
+      rowDetails([
+        ['服务器', group.serverName], ['镜像', container.imageName], ['状态', STATE_LABEL[container.state] || '未知状态'],
+        ['端口', (container.ports || []).join('\n')], ['运行时长', container.runTime], ['来源', source],
+      ]),
+      canWrite() && [
+        h('button', { class: 'btn', onclick: busy(async () => { close(); await operate(target, 'restart', container.name); }) }, '重启容器'),
+        h('button', { class: 'btn', onclick: () => { close(); upgradeContainerDialog(group, container); } }, '升级镜像'),
+        h('button', { class: 'btn danger', onclick: busy(async () => { close(); await operate(target, 'remove', container.name); }) }, '删除容器'),
       ]));
   }
 
-  function composeRow(g, c) {
-    const op = (operation, label, danger) => h('button', {
-      class: `btn link${danger ? ' danger' : ''}`,
-      onclick: busy(async () => {
-        if (operation !== 'up' && operation !== 'start' && !(await confirmDialog(`${label}编排`,
-          operation === 'down' ? `确定对“${c.name}”执行 down 吗？编排内的容器会被停止并移除，数据卷与 compose 文件保留。` : `确定${label}“${c.name}”吗？`,
-          { danger, label }))) return;
-        showJob(await api('POST', '/api/composes/operate', { serverId: g.serverId, name: c.name, path: c.path, operation }));
-        await reload();
-      }),
-    }, label);
+  function rowDetails(entries) {
+    return h('dl', null, entries.map(([label, value]) => h('div', { class: 'server-fact' },
+      h('dt', null, label), h('dd', { class: 'wrap' }, value || '-'))));
+  }
+
+  function containerRow(group, container) {
+    const key = `${group.serverId}\n${container.name}`;
+    const target = { serverId: group.serverId, name: container.name };
+    visibleContainers.set(key, target);
+    const box = h('input', { type: 'checkbox', 'aria-label': `选择 ${group.serverName} 的 ${container.name}`, onchange: () => {
+      box.checked ? picked.set(key, target) : picked.delete(key);
+      syncSelection();
+    } });
+    boxes.set(key, box);
+    const running = container.state === 'running';
     return h('tr', null,
-      h('td', null, server ? g.serverName : h('a', { href: serverHref(g.serverId, 'composes') }, g.serverName)),
-      h('td', null, c.name, ' ', c.createdBy === 'Apps' && h('span', { class: 'badge' }, '应用商店')),
-      h('td', { class: 'num' }, `${c.runningCount ?? 0} / ${c.containerCount ?? 0}`),
-      h('td', { class: 'wrap mono', title: c.path }, c.path || '-'),
-      h('td', { class: 'num' }, c.createdAt || '-'),
-      h('td', { class: 'actions' }, canWrite() && [op('up', '启动'), op('restart', '重启'), op('stop', '停止'), op('down', 'Down', true)]));
+      canWrite() && h('td', null, box),
+      !server && h('td', { class: 'container-detail-column' }, h('a', { href: serverHref(group.serverId, 'containers') }, group.serverName)),
+      h('td', { class: 'container-name' }, container.name, !server && h('div', { class: 'container-mobile-detail' },
+        h('a', { href: serverHref(group.serverId, 'containers') }, group.serverName))),
+      h('td', { class: 'wrap mono container-detail-column', title: container.imageName }, container.imageName),
+      h('td', null, h('span', { class: `badge ${STATE_BADGE[container.state] ?? ''}`, title: container.state }, STATE_LABEL[container.state] || '未知状态')),
+      h('td', { class: 'wrap mono container-detail-column', title: (container.ports || []).join('\n') }, (container.ports || []).join(', ') || '-'),
+      h('td', { class: 'num container-detail-column' }, container.runTime || '-'),
+      h('td', { class: 'container-detail-column' }, container.isFromApp ? h('span', { class: 'badge', title: container.appInstallName || container.appName }, '应用商店')
+        : container.isFromCompose ? h('span', { class: 'badge' }, 'Compose') : h('span', { class: 'muted' }, '独立')),
+      h('td', { class: 'actions' }, canWrite() && [
+        h('button', { class: 'btn link', onclick: busy(() => operate([{ serverId: group.serverId, names: [container.name] }], running ? 'stop' : 'start', container.name)) }, running ? '停止' : '启动'),
+        !container.isFromApp && !container.isFromCompose && h('button', { class: 'btn link', onclick: busy(() =>
+          openContainerSettings({ api, h, field, check, modal, toast, showJob, isActive: () => main.isConnected }, group, container, reload)) }, '编辑设置'),
+      ], h('button', { class: 'btn link', 'aria-label': `${canWrite() ? '更多操作' : '容器详情'} ${container.name}`, onclick: () => containerMore(group, container) }, canWrite() ? '更多' : '详情')));
+  }
+
+  async function operateCompose(group, compose, operation, label, danger = false) {
+    if (operation !== 'up' && operation !== 'start' && !(await confirmDialog(`${label}编排`,
+      operation === 'down' ? `确定对“${compose.name}”执行 down 吗？编排内的容器会被停止并移除，数据卷与 compose 文件保留。` : `确定${label}“${compose.name}”吗？`,
+      { danger, label }))) return;
+    if (!main.isConnected) return;
+    showJob(await api('POST', '/api/composes/operate', { serverId: group.serverId, name: compose.name, path: compose.path, operation }));
+    await reload();
+  }
+
+  function composeMore(group, compose) {
+    const close = modal(`${compose.name} · ${canWrite() ? '编排操作' : '详情'}`, h('div', { class: 'server-more-actions row-more-actions' },
+      rowDetails([
+        ['服务器', group.serverName], ['运行 / 全部容器', `${compose.runningCount ?? 0} / ${compose.containerCount ?? 0}`],
+        ['路径', compose.path], ['创建时间', compose.createdAt], ['来源', compose.createdBy === 'Apps' ? '应用商店' : compose.createdBy],
+      ]),
+      canWrite() && [
+        h('button', { class: 'btn', onclick: busy(async () => { close(); await operateCompose(group, compose, 'restart', '重启'); }) }, '重启编排'),
+        h('button', { class: 'btn', onclick: busy(async () => { close(); await operateCompose(group, compose, 'stop', '停止'); }) }, '停止编排'),
+        h('button', { class: 'btn danger', onclick: busy(async () => { close(); await operateCompose(group, compose, 'down', '移除容器', true); }) }, 'Down（移除编排容器）'),
+      ]));
+  }
+
+  function composeRow(group, compose) {
+    return h('tr', null,
+      !server && h('td', { class: 'container-detail-column' }, h('a', { href: serverHref(group.serverId, 'composes') }, group.serverName)),
+      h('td', { class: 'container-name' }, compose.name, ' ', compose.createdBy === 'Apps' && h('span', { class: 'badge' }, '应用商店'),
+        !server && h('div', { class: 'container-mobile-detail' }, h('a', { href: serverHref(group.serverId, 'composes') }, group.serverName))),
+      h('td', { class: 'num' }, `${compose.runningCount ?? 0} / ${compose.containerCount ?? 0}`),
+      h('td', { class: 'wrap mono container-detail-column', title: compose.path }, compose.path || '-'),
+      h('td', { class: 'num container-detail-column' }, compose.createdAt || '-'),
+      h('td', { class: 'actions' }, canWrite() && [
+        h('button', { class: 'btn link', onclick: busy(() => operateCompose(group, compose, 'up', '启动')) }, '启动'),
+      ], h('button', { class: 'btn link', 'aria-label': `${canWrite() ? '更多编排操作' : '编排详情'} ${compose.name}`, onclick: () => composeMore(group, compose) }, canWrite() ? '更多' : '详情')));
   }
 
   const defaultTargets = () => (server?.id ? [server.id] : serverSel.value && serverSel.value !== 'all' ? [serverSel.value] : []);
@@ -1026,7 +1159,10 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     }
     if (!main.isConnected) return;
     fill(serverSel, h('option', { value: 'all' }, '全部服务器'),
-      state.servers.map((s) => h('option', { value: s.id, selected: s.id === preset }, s.name)));
+      state.servers.map((s) => h('option', { value: s.id }, s.name)));
+    if (!server && !state.servers.some((item) => item.id === scope)) scope = state.containerScope = 'all';
+    serverSel.value = scope;
+    restoreFilters();
     drawTabs();
     reload();
   })();

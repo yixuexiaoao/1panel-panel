@@ -1,4 +1,6 @@
 // 编辑独立容器时只提交实际变化的字段，其余配置由后端从面板重新读取。
+let editorSequence = 0;
+
 export async function openContainerSettings(ctx, group, container, reload) {
   const { api, h, field, check, modal, toast, showJob, isActive = () => true } = ctx;
   const endpoint = `/api/servers/${encodeURIComponent(group.serverId)}/container-settings`;
@@ -24,42 +26,99 @@ export async function openContainerSettings(ctx, group, container, reload) {
     'aria-label': 'CPU 核数上限' });
   const memory = h('input', { type: 'number', min: '0', step: 'any', value: settings.memory,
     'aria-label': '内存上限（MiB）' });
-  const environmentList = h('div');
+  const editorId = `container-editor-${++editorSequence}`;
+  const environmentList = h('div', { class: 'env-list' });
+  const filter = h('input', { type: 'search', placeholder: '按变量名筛选', 'aria-label': '按变量名筛选' });
+  const count = h('span', { class: 'muted', role: 'status' });
+  const empty = h('div', { class: 'env-empty muted' });
+  const changeSummary = h('p', { class: 'editor-change-summary', role: 'status' });
   const rows = [];
+
+  function updateChanges() {
+    const categories = [];
+    if (image.value.trim() !== settings.image) categories.push('镜像');
+    if (restart.value !== restartPolicy) categories.push('重启策略');
+    if (!cpu.value || !memory.value || Number(cpu.value) !== settings.nanoCPUs || Number(memory.value) !== settings.memory) categories.push('资源限制');
+    const active = rows.filter((row) => !row.removed);
+    const envChanged = active.length !== settings.env.length || active.some((row, index) =>
+      !row.existing || row.original !== settings.env[index] || row.name.value !== row.originalKey ||
+      row.value.value !== row.initialValue || row.hasValue.checked !== row.original.includes('='));
+    if (envChanged) categories.push('环境变量');
+    changeSummary.textContent = categories.length ? `将修改${categories.join('、')}` : '尚未修改设置';
+  }
+
+  function filterRows() {
+    const query = filter.value.toLocaleLowerCase();
+    let total = 0;
+    let visible = 0;
+    for (const row of rows) {
+      if (row.removed) continue;
+      total++;
+      row.element.hidden = !row.name.value.toLocaleLowerCase().includes(query);
+      if (!row.element.hidden) visible++;
+    }
+    count.textContent = query ? `显示 ${visible} / ${total} 个变量` : `${total} 个变量`;
+    empty.textContent = total ? '没有匹配的变量' : '未配置环境变量';
+    empty.hidden = visible > 0;
+  }
+  filter.addEventListener('input', filterRows);
 
   function addEnvironment(existing) {
     const original = existing ?? '=';
     const separator = original.indexOf('=');
     const originalKey = separator < 0 ? original : original.slice(0, separator);
     const originalValue = separator < 0 ? '' : original.slice(separator + 1);
-    const name = h('input', { type: 'text', value: originalKey, autocomplete: 'off', spellcheck: false,
+    const name = h('input', { class: 'env-name', type: 'text', value: originalKey, autocomplete: 'off', spellcheck: false,
       'aria-label': '环境变量名' });
     const hasValue = h('input', { type: 'checkbox', checked: separator >= 0 });
     const value = h('textarea', { value: originalValue, rows: 2, spellcheck: false, disabled: separator < 0,
       'aria-label': '环境变量值' });
     const row = { original, existing: existing !== undefined, originalKey, initialValue: value.value, name, value, hasValue, removed: false };
-    hasValue.addEventListener('change', () => { value.disabled = !hasValue.checked; });
-    const element = h('div', { style: { borderBottom: '1px solid var(--line)', marginBottom: '12px', paddingBottom: '8px' } },
-      h('div', { class: 'toolbar' }, name,
+    const valueState = h('span', { class: 'env-value-state muted' });
+    const panel = h('div', { class: 'env-value-panel', id: `${editorId}-value-${rows.length}`, hidden: true },
+      check('显式设置变量值', hasValue), field('变量值', value));
+    const toggle = h('button', { class: 'btn small', type: 'button', 'aria-expanded': 'false', 'aria-controls': panel.id,
+      onclick: () => {
+        panel.hidden = !panel.hidden;
+        toggle.setAttribute('aria-expanded', String(!panel.hidden));
+        toggle.textContent = panel.hidden ? '查看 / 编辑值' : '收起值';
+      } }, '查看 / 编辑值');
+    function updateValueState() {
+      valueState.textContent = !hasValue.checked ? '仅变量名' : value.value === '' ? '空值' : /[\r\n]/u.test(value.value) ? '多行值' : '已设置';
+      value.disabled = !hasValue.checked;
+    }
+    function handleValueChange() {
+      updateValueState();
+      updateChanges();
+    }
+    hasValue.addEventListener('change', handleValueChange);
+    value.addEventListener('input', handleValueChange);
+    name.addEventListener('input', updateChanges);
+    name.addEventListener('change', filterRows);
+    const element = h('div', { class: 'env-row' },
+      h('div', { class: 'env-row-summary' }, name, valueState, toggle,
         h('button', { class: 'btn small danger', type: 'button', onclick: () => {
           row.removed = true;
           element.remove();
-          drawEmpty();
+          filterRows();
+          updateChanges();
         } }, '删除变量')),
-      check('显式设置变量值', hasValue), value);
+      panel);
+    row.element = element;
+    row.expand = () => {
+      panel.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      toggle.textContent = '收起值';
+    };
     rows.push(row);
     environmentList.append(element);
-    drawEmpty();
-    return name;
+    updateValueState();
+    return row;
   }
 
-  const empty = h('div', { class: 'muted' }, '未配置环境变量');
-  function drawEmpty() {
-    if (rows.some((row) => !row.removed)) empty.remove();
-    else environmentList.append(empty);
-  }
   settings.env.forEach(addEnvironment);
-  drawEmpty();
+  environmentList.append(empty);
+  filterRows();
 
   function changedEnvironment() {
     return rows.filter((row) => !row.removed).map((row) => {
@@ -73,16 +132,60 @@ export async function openContainerSettings(ctx, group, container, reload) {
     });
   }
 
-  const body = h('div', null,
-    h('p', { class: 'muted' }, `${group.serverName || group.name || ''} · ${settings.name || container.name}`),
+  const basic = h('section', { class: 'editor-section', id: `${editorId}-basic`, role: 'tabpanel',
+    'aria-labelledby': `${editorId}-basic-tab` },
     field('镜像', image), field('重启策略', restart),
-    h('div', { class: 'grid2' }, field('CPU 核数上限', cpu, '0 表示不限'), field('内存上限（MiB）', memory, '0 表示不限')),
-    h('div', { class: 'toolbar' }, h('strong', null, '环境变量'),
-      h('button', { class: 'btn small', type: 'button', onclick: () => addEnvironment().focus() }, '添加变量')),
+    h('div', { class: 'grid2' }, field('CPU 核数上限', cpu, '0 表示不限'), field('内存上限（MiB）', memory, '0 表示不限')));
+  const environment = h('section', { class: 'editor-section', id: `${editorId}-environment`, role: 'tabpanel', hidden: true,
+    'aria-labelledby': `${editorId}-environment-tab` },
+    h('div', { class: 'env-toolbar' }, filter, count,
+      h('button', { class: 'btn small', type: 'button', onclick: () => {
+        filter.value = '';
+        const row = addEnvironment();
+        row.expand();
+        filterRows();
+        updateChanges();
+        row.name.focus();
+      } }, '添加变量')),
     environmentList,
-    h('p', { class: 'hint muted' }, '变量值支持等号、空值和换行。取消显式设置后，将只传入变量名。'),
-    h('p', { class: 'error' }, '保存设置会重建并启动容器。运行中的服务会短暂中断，已停止的容器也会启动。'),
-    check('我已确认重建此容器', acknowledge));
+    h('p', { class: 'hint muted' }, '展开后可查看或编辑值，支持等号、空值和多行。筛选仅隐藏列表项。'));
+  const tabs = [
+    { label: '基础设置', id: 'basic', panel: basic },
+    { label: '环境变量', id: 'environment', panel: environment },
+  ];
+  function selectTab(index, focus = false) {
+    tabs.forEach((tab, position) => {
+      const selected = index === position;
+      tab.panel.hidden = !selected;
+      tab.button.className = `btn${selected ? ' primary' : ''}`;
+      tab.button.setAttribute('aria-selected', String(selected));
+      tab.button.tabIndex = selected ? 0 : -1;
+    });
+    if (focus) tabs[index].button.focus();
+  }
+  const sections = h('div', { class: 'editor-sections', role: 'tablist', 'aria-label': '容器设置分类' },
+    tabs.map((tab, index) => {
+      tab.button = h('button', { class: `btn${index === 0 ? ' primary' : ''}`, type: 'button', id: `${editorId}-${tab.id}-tab`,
+        role: 'tab', 'aria-controls': tab.panel.id, 'aria-selected': String(index === 0), tabIndex: index === 0 ? 0 : -1,
+        onclick: () => selectTab(index), onkeydown: (event) => {
+          const destination = { ArrowLeft: 1 - index, ArrowRight: 1 - index, Home: 0, End: tabs.length - 1 }[event.key];
+          if (destination === undefined) return;
+          event.preventDefault();
+          selectTab(destination, true);
+        } }, tab.label);
+      return tab.button;
+    }));
+  for (const input of [image, restart, cpu, memory]) {
+    input.addEventListener('input', updateChanges);
+    input.addEventListener('change', updateChanges);
+  }
+  updateChanges();
+  const body = h('div', { class: 'container-editor' },
+    h('p', { class: 'muted' }, `${group.serverName || group.name || ''} · ${settings.name || container.name}`),
+    sections, basic, environment,
+    h('div', { class: 'editor-confirmation' }, changeSummary,
+      h('p', { class: 'error' }, '保存设置会重建并启动容器。运行中的服务会短暂中断，已停止的容器也会启动。'),
+      check('我已确认重建此容器', acknowledge)));
 
   modal(`编辑容器 ${settings.name || container.name}`, body, [{ label: '保存并重建', onClick: async () => {
     const patch = {};
