@@ -15,12 +15,13 @@ const cfg = { ...loadConfig({ DATA_DIR: dataDir, ADMIN_PASSWORD: DEMO_PASSWORD, 
 const app = createApp(cfg);
 
 const panels = [
-  ['香港-01', '生产', createMockPanel({ apiKey: KEY, upgradeDelayMs: 4000 }), KEY],
-  ['东京-02', '生产', createMockPanel({ apiKey: KEY, version: 'v2.0.6', upgradeDelayMs: 4000 }), KEY],
+  ['香港-01', '生产', createMockPanel({ apiKey: KEY, version: 'v2.0.5', newVersion: 'v2.0.6', latestVersion: 'v2.5.2', testVersion: 'v2.6.0-beta.1', upgradeDelayMs: 4000 }), KEY],
+  ['东京-02', '生产', createMockPanel({ apiKey: KEY, version: 'v2.0.6', newVersion: 'v2.0.6', latestVersion: 'v2.5.2', upgradeDelayMs: 4000 }), KEY],
   ['测试机', '测试', createMockPanel({ apiKey: KEY, upgradeDelayMs: 4000 }), 'wrong-key'],
 ];
 for (const [name, group, panel, key] of panels) {
   if (name === '香港-01') panel.state.clock.failures = ['failed to read server response: read udp 192.0.2.2:49830->192.0.2.3:123: i/o timeout'];
+  if (name === '东京-02') panel.state.ssls = panel.state.ssls.slice(1);
   panel.state.files = [
     { path: '/workspace', name: 'workspace', isDir: true, isSymlink: false },
     { path: '/workspace/readme.txt', name: 'readme.txt', isDir: false, isSymlink: false, content: '1Panel Fleet 本地演示\n' },

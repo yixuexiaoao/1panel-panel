@@ -21,6 +21,7 @@ const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf
 const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/ops-center.js': ['ops-center.js', 'text/javascript; charset=utf-8'],
   '/server-tools.js': ['server-tools.js', 'text/javascript; charset=utf-8'],
   '/container-settings.js': ['container-settings.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
@@ -29,6 +30,17 @@ const STATIC = {
 const CONTAINER_OPS = ['start', 'stop', 'restart', 'kill', 'pause', 'unpause', 'remove'];
 const COMPOSE_OPS = ['up', 'start', 'restart', 'stop', 'down'];
 const RESTART_POLICIES = ['no', 'always', 'unless-stopped', 'on-failure'];
+const UPGRADE_CHANNELS = new Set(['auto', 'new', 'latest', 'test']);
+const LOG_SINCE = new Set(['all', '10m', '1h', '6h', '24h', '7d']);
+const PRUNE_LABELS = {
+  image: '未使用镜像',
+  container: '已停止容器',
+  buildcache: '构建缓存',
+  network: '未使用网络',
+  volume: '未使用数据卷',
+};
+const PRUNE_TYPES = Object.keys(PRUNE_LABELS);
+const VERSION_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const MAX_JSON = 1024 * 1024;
 
 const lines = (v) => String(v || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -53,6 +65,30 @@ const posInt = (v) => {
   return n;
 };
 const ver = (v) => String(v || '').replace(/^v/i, '');
+
+function parseUpgradeVersion(v) {
+  const s = typeof v === 'string' ? v.trim() : '';
+  if (!s || !VERSION_RE.test(s)) throw new HttpError(400, '目标版本号格式无效');
+  return s.startsWith('v') ? s : `v${s}`;
+}
+
+export function resolveUpgradeTarget(info, channel = 'auto', targetVersion = '') {
+  if (targetVersion !== undefined && targetVersion !== null && typeof targetVersion !== 'string') {
+    throw new HttpError(400, '目标版本号格式无效');
+  }
+  const custom = typeof targetVersion === 'string' ? targetVersion.trim() : '';
+  if (custom) return parseUpgradeVersion(custom);
+  if (channel === 'test') return info?.testVersion || '';
+  if (channel === 'latest') return info?.latestVersion || info?.newVersion || '';
+  if (channel === 'new') return info?.newVersion || '';
+  return info?.newVersion || info?.latestVersion || '';
+}
+
+function sslDaysLeft(expireDate) {
+  const t = Date.parse(expireDate || '');
+  if (!Number.isFinite(t) || new Date(t).getUTCFullYear() <= 1971) return null;
+  return Math.floor((t - Date.now()) / 86400_000);
+}
 
 /** 把表单里的简写（每行一条）转换成 1Panel 的 ContainerOperate 请求体 */
 export function buildContainerSpec(b) {
@@ -160,23 +196,35 @@ export function createApp(cfg, log = console.log) {
 
   const upgrading = new Set(); // 正在升级的服务器，防止对同一台重复提交
 
-  async function upgradeWorker(target, report, channel) {
+  async function upgradeWorker(target, report, opts = {}) {
+    const { channel = 'auto', targetVersion = '', guard } = typeof opts === 'string' ? { channel: opts } : opts;
+    if (guard) guard();
     if (upgrading.has(target.serverId)) throw new Error('该服务器已有升级任务在进行');
     upgrading.add(target.serverId);
     try {
-      return await doUpgrade(target, report, channel);
+      return await doUpgrade(target, report, { channel, targetVersion });
     } finally {
       upgrading.delete(target.serverId);
     }
   }
 
-  async function doUpgrade(target, report, channel) {
+  async function doUpgrade(target, report, { channel = 'auto', targetVersion = '' } = {}) {
+    report('检查版本…');
     const server = mustServer(target.serverId);
     const s = store.resolve(server);
     const before = (await api.settings(s))?.systemVersion || '';
-    const info = await api.upgradeInfo(s);
-    const version = channel === 'latest' ? info?.latestVersion || info?.newVersion : info?.newVersion;
-    if (!version || ver(version) === ver(before)) return `已是最新版本 ${before}`;
+    let info = null;
+    let version = targetVersion;
+    if (!version) {
+      info = await api.upgradeInfo(s);
+      version = resolveUpgradeTarget(info, channel, '');
+    }
+    if (!version || ver(version) === ver(before)) {
+      if (channel === 'new' && !targetVersion && !info?.newVersion && info?.latestVersion) {
+        return `当前分支已是最新 ${before}（另有新版本 ${info.latestVersion}，可切换最新稳定版通道升级）`;
+      }
+      return `已是最新版本 ${before}`;
+    }
     report(`${before} → ${version}，已提交升级`);
     try {
       await api.upgrade(s, version);
@@ -264,6 +312,51 @@ export function createApp(cfg, log = console.log) {
     store.audit({ user, ip, action: '删除服务器', detail: server.name });
   });
 
+  route('POST', '/api/servers/import', WRITE, async ({ body, user, ip }) => {
+    const items = body.items;
+    if (!Array.isArray(items) || items.length < 1 || items.length > 100) {
+      throw new HttpError(400, '请提供 1 至 100 条服务器配置');
+    }
+    const skipExisting = body.skipExisting !== false;
+    const seenUrls = new Set(
+      store.listServers().map((s) => {
+        try {
+          return new URL(s.url).origin;
+        } catch {
+          return s.url;
+        }
+      }),
+    );
+    const added = [];
+    const skipped = [];
+    const errors = [];
+    for (const [index, raw] of items.entries()) {
+      const item = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+      let fields;
+      try {
+        fields = parseServer(item);
+      } catch (e) {
+        if (e instanceof HttpError) {
+          errors.push({ index, name: str(item.name, 60), error: e.message });
+          continue;
+        }
+        throw e;
+      }
+      const origin = new URL(str(item.url, 300)).origin;
+      if (seenUrls.has(origin) && skipExisting) {
+        skipped.push({ index, name: fields.name, url: origin, reason: '地址已存在' });
+        continue;
+      }
+      seenUrls.add(origin);
+      added.push(store.addServer(fields));
+    }
+    await mapLimit(added, cfg.concurrency, (sv) => poller.pollOne(sv, { checkUpgrade: true }).catch(() => {}));
+    const names = added.map((s) => s.name).join('、');
+    const summary = `新增 ${added.length} 台${names ? `（${names}）` : ''}，跳过 ${skipped.length} 台，失败 ${errors.length} 台`;
+    store.audit({ user, ip, action: '批量导入服务器', detail: summary });
+    return { added: added.map(publicServer), skipped, errors };
+  });
+
   // 刷新只读取状态，只读模式下也允许
   route('POST', '/api/servers/:id/refresh', READ, async ({ params }) => {
     const server = mustServer(params.id);
@@ -310,7 +403,12 @@ export function createApp(cfg, log = console.log) {
 
   const syncingTime = new Set();
   route('POST', '/api/maintenance/time/sync', WRITE, (ctx) => {
-    const job = startJob(ctx, { type: 'maintenance', title: '同步系统时间', concurrency: Math.min(cfg.concurrency, 2) },
+    const job = startJob(ctx, {
+      type: 'maintenance',
+      title: '同步系统时间',
+      concurrency: Math.min(cfg.concurrency, 2),
+      retry: { endpoint: '/api/maintenance/time/sync', payload: {} },
+    },
       targetsOf(ctx.body.serverIds), async ({ serverId }, report) => {
         if (syncingTime.has(serverId)) throw new Error('该服务器已有时间同步任务正在执行');
         syncingTime.add(serverId);
@@ -342,13 +440,65 @@ export function createApp(cfg, log = console.log) {
   });
 
   // ---- 面板升级 ----
+  route('POST', '/api/upgrade/check', READ, async ({ body }) => {
+    const servers = Array.isArray(body.serverIds) && body.serverIds.length
+      ? targetsOf(body.serverIds).map((t) => mustServer(t.serverId))
+      : store.listServers();
+    await mapLimit(servers, cfg.concurrency, (sv) => poller.pollOne(sv, { checkUpgrade: true }).catch(() => null));
+    return servers.map((sv) => {
+      const st = poller.get(sv.id);
+      return {
+        serverId: sv.id,
+        name: sv.name,
+        state: st.state || 'unknown',
+        error: st.error || '',
+        version: st.version || '',
+        edition: st.edition || '',
+        upgrade: st.upgrade || null,
+      };
+    });
+  });
+
+  route('POST', '/api/upgrade/notes', READ, async ({ body }) => {
+    const server = mustServer(body.serverId);
+    const version = parseUpgradeVersion(body.version);
+    const note = await api.upgradeNotes(store.resolve(server), version);
+    return { version, releaseNote: String(note || '').slice(0, 65536) };
+  });
+
   route('POST', '/api/upgrade', WRITE, (ctx) => {
-    const channel = ctx.body.channel === 'latest' ? 'latest' : 'new';
+    const b = ctx.body;
+    const targetVersion = resolveUpgradeTarget({}, 'auto', b.targetVersion ?? '');
+    const channel = UPGRADE_CHANNELS.has(b.channel) ? b.channel : 'auto';
+    const rolling = !!b.rolling;
+    const stopOnError = !!b.stopOnError;
+    let failedServer = '';
+    const guard = stopOnError
+      ? () => { if (failedServer) throw new Error(`前序服务器 ${failedServer} 升级失败，已按策略跳过`); }
+      : null;
+    const detail = [
+      targetVersion ? `目标 ${targetVersion}` : `通道 ${channel}`,
+      rolling && '滚动',
+      stopOnError && '遇错停止',
+    ].filter(Boolean).join(' · ');
     const job = startJob(
       ctx,
-      { type: 'upgrade', title: '升级 1Panel', concurrency: cfg.upgradeConcurrency },
-      targetsOf(ctx.body.serverIds),
-      (t, report) => upgradeWorker(t, report, channel),
+      {
+        type: 'upgrade',
+        title: '升级 1Panel',
+        detail,
+        concurrency: rolling ? 1 : cfg.upgradeConcurrency,
+        retry: { endpoint: '/api/upgrade', payload: { channel, targetVersion, rolling, stopOnError } },
+      },
+      targetsOf(b.serverIds),
+      async (t, report) => {
+        try {
+          return await upgradeWorker(t, report, { channel, targetVersion, guard });
+        } catch (e) {
+          if (stopOnError && !failedServer) failedServer = t.name;
+          throw e;
+        }
+      },
     );
     return jobs.view(job);
   });
@@ -393,6 +543,38 @@ export function createApp(cfg, log = console.log) {
         }
       });
     return jobs.view(job);
+  });
+
+  route('GET', '/api/servers/:id/containers/logs', READ, async ({ params, query }) => {
+    const panel = panelOf(params.id);
+    const type = query.get('type') === 'compose' ? 'compose' : 'container';
+    const rawName = query.get('name');
+    let name;
+    if (type === 'compose') {
+      const parts = String(rawName || '').split(',').map((p) => p.trim()).filter(Boolean);
+      if (!parts.length) throw new HttpError(400, '请提供规范的绝对路径');
+      name = parts.map(filePath).join(',');
+    } else {
+      name = editContainerName(rawName);
+    }
+    let tail = 200;
+    if (query.has('tail') && query.get('tail') !== '') {
+      tail = Number(query.get('tail'));
+      if (!Number.isInteger(tail) || tail < 10 || tail > 2000) {
+        throw new HttpError(400, '日志行数须为 10 至 2000 的整数');
+      }
+    }
+    const since = query.get('since') || 'all';
+    if (!LOG_SINCE.has(since)) throw new HttpError(400, '时间范围无效');
+    const timestamp = query.get('timestamp') !== 'false';
+    const logs = await api.containerLogs(panel, {
+      container: name,
+      containerType: type,
+      since,
+      tail,
+      timestamp,
+    });
+    return { container: name, type, tail, since, logs };
   });
 
   route('GET', '/api/containers', READ, ({ query }) => {
@@ -454,6 +636,73 @@ export function createApp(cfg, log = console.log) {
       },
     );
     return settled(job);
+  });
+
+  route('GET', '/api/images', READ, async ({ query }) => {
+    const name = str(query.get('name'), 100);
+    const groups = await collect(query.get('server'), (s) =>
+      api.searchImages(s, { name }, { timeout: cfg.requestTimeoutMs }));
+    for (const g of groups) {
+      g.items = g.items.map((x) => ({
+        id: String(x.id || ''),
+        tags: Array.isArray(x.tags) ? x.tags : [],
+        size: Number(x.size) || 0,
+        isUsed: !!x.isUsed,
+        createdAt: x.createdAt || '',
+      }));
+    }
+    return groups;
+  });
+
+  route('POST', '/api/images/remove', WRITE, (ctx) => {
+    const { targets, force } = ctx.body;
+    if (!Array.isArray(targets) || !targets.length) throw new HttpError(400, '请选择要删除的镜像');
+    const byServer = new Map();
+    for (const t of targets) {
+      if (!t || typeof t !== 'object') throw new HttpError(400, '镜像目标无效');
+      mustServer(t.serverId);
+      if (!Array.isArray(t.ids) || !t.ids.length) throw new HttpError(400, '请选择要删除的镜像');
+      const set = byServer.get(t.serverId) || new Set();
+      for (const rawId of t.ids) {
+        if (typeof rawId !== 'string') throw new HttpError(400, '镜像 ID 无效');
+        const id = str(rawId, 200);
+        if (!id || rawId.trim().length > 200) throw new HttpError(400, '镜像 ID 无效');
+        set.add(id);
+      }
+      byServer.set(t.serverId, set);
+    }
+    const job = startJob(
+      ctx,
+      { type: 'image', title: '删除镜像', concurrency: cfg.concurrency },
+      targetsOf([...byServer.keys()]),
+      async (t, report) => {
+        const ids = [...byServer.get(t.serverId)];
+        await runPanelTask(panelOf(t.serverId), report, '面板正在删除镜像…', (s) => api.removeImages(s, ids, !!force));
+        return `已删除 ${ids.length} 个镜像`;
+      },
+    );
+    return settled(job);
+  });
+
+  route('POST', '/api/containers/prune', WRITE, (ctx) => {
+    const { serverIds, pruneType, withTagAll } = ctx.body;
+    if (!PRUNE_TYPES.includes(pruneType)) throw new HttpError(400, '不支持的清理类型');
+    const tagAll = !!withTagAll;
+    const job = startJob(
+      ctx,
+      {
+        type: 'container',
+        title: `清理 Docker ${PRUNE_LABELS[pruneType]}`,
+        concurrency: cfg.concurrency,
+        retry: { endpoint: '/api/containers/prune', payload: { pruneType, withTagAll: tagAll } },
+      },
+      targetsOf(serverIds),
+      async (t, report) => {
+        await runPanelTask(panelOf(t.serverId), report, '面板正在清理 Docker 资源…', (s) => api.pruneDocker(s, pruneType, tagAll));
+        return '清理完成';
+      },
+    );
+    return jobs.view(job);
   });
 
   route('POST', '/api/images/pull', WRITE, (ctx) => {
@@ -567,18 +816,21 @@ export function createApp(cfg, log = console.log) {
     throw new Error(`等待面板结果超时，请在原面板核对后再操作（${id}）`);
   }
 
+  async function runPanelTask(s, report, msg, submit) {
+    let taskID;
+    try {
+      taskID = (await submit(s)).taskID;
+    } catch (e) {
+      if (!e.taskID || !e.network) throw e;
+      taskID = e.taskID;
+    }
+    report(msg);
+    await waitPanelTask(s, taskID);
+  }
+
   function startFileJob(ctx, title, detail, submit) {
     const job = startJob(ctx, { type: 'file', title, detail, concurrency: 1 }, targetsOf([ctx.params.id]), async (target, report) => {
-      const s = panelOf(target.serverId);
-      let id;
-      try {
-        id = (await submit(s)).taskID;
-      } catch (e) {
-        if (!e.taskID || !e.network) throw e;
-        id = e.taskID;
-      }
-      report('面板处理中…');
-      await waitPanelTask(s, id);
+      await runPanelTask(panelOf(target.serverId), report, '面板处理中…', submit);
       return '面板任务已完成';
     });
     return jobs.view(job);
@@ -821,6 +1073,74 @@ export function createApp(cfg, log = console.log) {
 
   route('POST', '/api/servers/:id/cronjobs/:cid/delete', WRITE, (ctx) =>
     auditDo(ctx, '删除定时任务', `#${ctx.params.cid}`, (s) => api.deleteCronjobs(s, [posInt(ctx.params.cid)], !!ctx.body.cleanData)));
+
+  // ---- SSL 证书 ----
+  route('GET', '/api/ssl', READ, async ({ query }) => {
+    const domain = str(query.get('domain'), 200);
+    const groups = await collect(query.get('server'), (s) =>
+      api.searchSSL(s, { domain }, { timeout: cfg.requestTimeoutMs }));
+    for (const g of groups) {
+      g.items = g.items.map((x) => ({
+        id: x.id,
+        primaryDomain: String(x.primaryDomain || ''),
+        domains: String(x.domains || ''),
+        provider: String(x.provider || ''),
+        status: String(x.status || ''),
+        autoRenew: !!x.autoRenew,
+        startDate: x.startDate || '',
+        expireDate: x.expireDate || '',
+        daysLeft: sslDaysLeft(x.expireDate),
+        message: String(x.message || ''),
+        description: String(x.description || ''),
+        organization: String(x.organization || ''),
+      }));
+    }
+    return groups;
+  });
+
+  route('POST', '/api/ssl/renew', WRITE, (ctx) => {
+    const raw = ctx.body.targets;
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > 200) {
+      throw new HttpError(400, '请选择 1 至 200 个证书目标');
+    }
+    const byServer = new Map();
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') throw new HttpError(400, '证书目标无效');
+      mustServer(item.serverId);
+      const sslId = posInt(item.sslId);
+      const domain = str(item.domain, 200);
+      const list = byServer.get(item.serverId) || [];
+      if (!list.some((x) => x.sslId === sslId)) {
+        list.push({ sslId, label: domain || `#${sslId}` });
+        byServer.set(item.serverId, list);
+      }
+    }
+    const job = startJob(
+      ctx,
+      { type: 'ssl', title: '续签 SSL 证书', concurrency: Math.min(cfg.concurrency, 3) },
+      targetsOf([...byServer.keys()]),
+      async (t, report) => {
+        const items = byServer.get(t.serverId);
+        const panel = panelOf(t.serverId);
+        const ok = [];
+        const failed = [];
+        for (const [idx, item] of items.entries()) {
+          report(`正在续签 ${item.label}（${idx + 1}/${items.length}）`);
+          try {
+            await api.obtainSSL(panel, item.sslId);
+            ok.push(item.label);
+          } catch (e) {
+            failed.push(`${item.label}（${e.message}）`);
+          }
+        }
+        if (failed.length) {
+          throw new Error(`续签部分失败：成功 ${ok.length}，失败 ${failed.length}：${failed.join('；')}`);
+        }
+        return `已续签 ${ok.length} 个证书：${ok.join('、')}`;
+      },
+    );
+    return jobs.view(job);
+  });
 
   // ---- 操作模板与批量命令 ----
   const findTemplate = (id) => {

@@ -1,6 +1,15 @@
 // 1Panel Fleet 前端。所有来自面板的数据都经 textContent 渲染，不拼接 HTML。
 import { renderServerFiles, renderServerCronjobs } from './server-tools.js';
 import { openContainerSettings } from './container-settings.js';
+import {
+  availableUpgrade,
+  openUpgradeDialog,
+  openUpgradeNoteModal,
+  renderMaintenanceCenter,
+  openContainerLogsModal,
+  openServerImportDialog,
+  exportServersJson,
+} from './ops-center.js';
 
 const state = {
   me: null,
@@ -101,10 +110,15 @@ function modal(title, body, buttons = [], { wide = false } = {}) {
       h('div', { class: 'body' }, body),
       h('footer', null,
         h('button', { class: 'btn', onclick: close }, buttons.length ? '取消' : '关闭'),
-        buttons.map((b) => h('button', {
-          class: `btn ${b.danger ? 'danger' : 'primary'}`,
-          onclick: busy(async () => { if ((await b.onClick()) !== false) close(); }),
-        }, b.label)))));
+        buttons.map((b) => {
+          const btn = h('button', {
+            class: `btn ${b.danger ? 'danger' : 'primary'}`,
+            disabled: !!b.disabled,
+            onclick: busy(async () => { if ((await b.onClick()) !== false) close(); }),
+          }, b.label);
+          b.init?.(btn);
+          return btn;
+        }))));
   $('#modal-root').append(overlay);
   (overlay.querySelector('input, textarea, select') || overlay.querySelector('button'))?.focus();
   return close;
@@ -281,6 +295,10 @@ function renderShell() {
 }
 
 const canWrite = () => Boolean(state.me && !state.me.readOnly);
+const opsCtx = () => ({
+  state, h, fill, api, toast, busy, modal, confirmDialog, field, block, check,
+  fmtBytes, fmtTime, fmtUptime, canWrite, serverHref, maintenanceDialog, showJob, loadServers,
+});
 const serverHref = (id, tab = 'overview') => `#/servers/${encodeURIComponent(id)}/${tab}${tab === 'files' && state.fileLocations.has(id) ? `?${state.fileLocations.get(id)}` : ''}`;
 const pageHeading = (title, description, actions) => h('div', { class: 'page-heading' },
   h('div', null, h('h1', { class: 'page-title' }, title), description && h('p', { class: 'page-description' }, description)), actions);
@@ -415,75 +433,8 @@ function maintenanceDialog(servers) {
   modal(targets.length === 1 ? `${targets[0].name} · 运维` : '批量运维', body, buttons, { wide: true });
 }
 
-async function viewMaintenance(main) {
-  const selected = new Set(state.selected);
-  const table = h('div', { class: 'card' });
-  const selectedNames = h('div', { class: 'maintenance-targets', role: 'status', 'aria-live': 'polite' });
-  const count = h('strong');
-  const run = h('button', { class: 'btn primary', disabled: true, onclick: () =>
-    maintenanceDialog(state.servers.filter((server) => selected.has(server.id))) }, '对所选服务器执行运维');
-  const search = h('input', { type: 'search', placeholder: '搜索名称 / 分组 / 地址', 'aria-label': '搜索运维目标', oninput: draw });
-  const all = h('input', { type: 'checkbox', 'aria-label': '选择当前显示的全部运维目标', onchange: () => {
-    for (const server of visible()) all.checked ? selected.add(server.id) : selected.delete(server.id);
-    syncSelection();
-  } });
-  const boxes = new Map();
-  main.append(
-    pageHeading('运维中心', '选择服务器执行资源巡检、连接与时钟巡检、时间同步。',
-      h('a', { class: 'btn', href: '#/containers' }, '容器与编排')),
-    h('div', { class: 'toolbar' }, search, h('span', { class: 'spacer' }),
-      h('button', { class: 'btn', onclick: busy(async () => { await loadServers(); draw(); }) }, '刷新服务器列表')),
-    h('div', { class: 'selection-bar' }, count, h('span', { class: 'spacer' }),
-      h('button', { class: 'btn small', onclick: () => { selected.clear(); syncSelection(); } }, '取消选择'), run),
-    selectedNames, table);
-
-  function visible() {
-    const query = search.value.trim().toLowerCase();
-    return state.servers.filter((server) => [server.name, server.group, server.url, server.status.hostname]
-      .some((value) => String(value || '').toLowerCase().includes(query)));
-  }
-
-  function syncSelection() {
-    const targets = state.servers.filter((server) => selected.has(server.id));
-    for (const [id, box] of boxes) box.checked = selected.has(id);
-    all.checked = boxes.size > 0 && [...boxes.keys()].every((id) => selected.has(id));
-    all.indeterminate = !all.checked && [...boxes.keys()].some((id) => selected.has(id));
-    all.disabled = boxes.size === 0;
-    count.textContent = `已选择 ${targets.length} 台服务器`;
-    run.disabled = targets.length === 0;
-    fill(selectedNames, targets.length
-      ? h('p', null, '本次运维目标：', targets.map((server) => server.name).join('、'))
-      : h('p', { class: 'muted' }, '勾选下方服务器以选择运维目标。离线服务器也可选择，执行后逐台显示结果。'));
-  }
-
-  function draw() {
-    if (!main.isConnected) return;
-    const ids = new Set(state.servers.map((server) => server.id));
-    for (const id of selected) if (!ids.has(id)) selected.delete(id);
-    boxes.clear();
-    const rows = visible().map((server) => {
-      const box = h('input', { type: 'checkbox', 'aria-label': `运维目标 ${server.name}`, checked: selected.has(server.id), onchange: () => {
-        box.checked ? selected.add(server.id) : selected.delete(server.id);
-        syncSelection();
-      } });
-      boxes.set(server.id, box);
-      return h('tr', null, h('td', null, box),
-        h('td', null, h('a', { href: serverHref(server.id) }, server.name), h('div', { class: 'muted' }, server.url)),
-        h('td', null, server.group || '未分组'),
-        h('td', null, h('span', { class: `badge ${server.status.state === 'online' ? 'ok' : ''}` },
-          server.status.state === 'online' ? '在线' : server.status.state === 'offline' ? '离线' : '待检查')));
-    });
-    fill(table, h('table', null,
-      h('thead', null, h('tr', null, h('th', null, all), h('th', null, '服务器'), h('th', null, '分组'), h('th', null, '连接状态'))),
-      h('tbody', null, rows.length ? rows : h('tr', null, h('td', { colSpan: 4, class: 'empty' }, '没有匹配的服务器')))));
-    syncSelection();
-  }
-  try {
-    await loadServers();
-    draw();
-  } catch (error) {
-    if (main.isConnected) fill(table, h('div', { class: 'empty' }, error.message));
-  }
+function viewMaintenance(main) {
+  state.cleanup = renderMaintenanceCenter(main, opsCtx());
 }
 
 async function viewServer(main, serverId, selectedTab) {
@@ -493,7 +444,7 @@ async function viewServer(main, serverId, selectedTab) {
     if (!main.isConnected) return;
     const server = state.servers.find((s) => s.id === serverId);
     if (!server) return fill(main, h('div', { class: 'empty' }, '服务器不存在或已移除。', h('a', { href: '#/servers' }, '返回服务器列表')));
-    const tabs = [['overview', '概览'], ['containers', '容器'], ['composes', 'Compose 编排'], ['files', '文件'], ['cronjobs', '定时任务']];
+    const tabs = [['overview', '概览'], ['containers', '容器'], ['composes', 'Compose 编排'], ['images', '本地镜像'], ['files', '文件'], ['cronjobs', '定时任务']];
     const tab = tabs.some(([id]) => id === selectedTab) ? selectedTab : 'overview';
     const status = server.status;
     const content = h('section', { class: 'server-content', 'aria-label': `${server.name} ${tabs.find(([id]) => id === tab)[1]}` });
@@ -519,7 +470,7 @@ async function viewServer(main, serverId, selectedTab) {
       h('nav', { class: 'server-tabs', 'aria-label': '单机管理' }, tabs.map(([id, label]) =>
         h('a', { href: serverHref(server.id, id), class: id === tab ? 'active' : '', 'aria-current': id === tab ? 'page' : null }, label))),
       content);
-    if (tab === 'containers' || tab === 'composes') {
+    if (tab === 'containers' || tab === 'composes' || tab === 'images') {
       viewContainers(content, { server, tab });
     } else if (tab === 'files' || tab === 'cronjobs') {
       const ctx = { server, h, fill, api, toast, busy, modal, confirmDialog, field, block, check, fmtBytes, fmtTime, canWrite,
@@ -536,7 +487,13 @@ function renderServerOverview(main, server) {
   const stat = (label, value) => h('div', { class: 'stat' }, h('div', { class: 'label' }, label), h('div', { class: 'value' }, value));
   const load = status.load?.map((n) => n == null ? '-' : Number(n).toFixed(2)).join(' / ') || '-';
   const detail = (label, value) => h('div', { class: 'server-fact' }, h('dt', null, label), h('dd', null, value || '-'));
+  const nextVer = status.state === 'online' ? availableUpgrade(status.upgrade) : '';
   main.append(
+    nextVer && h('div', { class: 'banner ops-upgrade-banner', role: 'status' },
+      h('span', null, `发现可用更新：当前 ${status.version || '-'} → ${nextVer}`),
+      h('span', { class: 'spacer' }),
+      h('button', { type: 'button', class: 'btn small', onclick: () => openUpgradeNoteModal(opsCtx(), server, nextVer) }, '查看更新日志'),
+      canWrite() && h('button', { type: 'button', class: 'btn small primary', onclick: () => openUpgradeDialog(opsCtx(), [server], () => renderShell()) }, '升级面板')),
     h('div', { class: 'stats' },
       stat('CPU', status.cpu == null ? '-' : `${status.cpu.toFixed(0)}%`),
       stat('内存', status.mem?.percent == null ? '-' : `${status.mem.percent.toFixed(0)}%`),
@@ -550,8 +507,15 @@ function renderServerOverview(main, server) {
       h('section', { class: 'card server-info' }, h('h2', null, '磁盘使用'),
         status.disks?.length ? status.disks.map((disk) => h('div', { class: 'server-disk' }, h('div', { class: 'toolbar' }, h('strong', null, disk.path), h('span', { class: 'spacer' }), `${fmtBytes(disk.used)} / ${fmtBytes(disk.total)}`), meter(disk.percent))) : h('p', { class: 'muted' }, '暂无磁盘信息'))),
     h('div', { class: 'server-shortcuts' },
-      [['containers', '管理容器', '查看运行状态、启动和停止容器'], ['composes', '管理编排', '部署和维护 Compose 项目'], ['files', '管理文件', '浏览目录、查看和编辑文件'], ['cronjobs', '管理定时任务', '查看执行记录、日志和调度状态']].map(([tab, title, description]) =>
-        h('a', { class: 'card server-shortcut', href: serverHref(server.id, tab) }, h('strong', null, title), h('span', { class: 'muted' }, description)))));
+      [
+        [serverHref(server.id, 'containers'), '管理容器', '查看运行状态、启动和停止容器'],
+        [serverHref(server.id, 'composes'), '管理编排', '部署和维护 Compose 项目'],
+        [serverHref(server.id, 'images'), '本地镜像', '查看和清理本地 Docker 镜像'],
+        [serverHref(server.id, 'files'), '管理文件', '浏览目录、查看和编辑文件'],
+        [serverHref(server.id, 'cronjobs'), '管理定时任务', '查看执行记录、日志和调度状态'],
+        [`#/maintenance?tab=ssl&server=${encodeURIComponent(server.id)}`, 'SSL 证书', '巡检证书到期状态与批量续签'],
+      ].map(([href, title, description]) =>
+        h('a', { class: 'card server-shortcut', href }, h('strong', null, title), h('span', { class: 'muted' }, description)))));
 }
 
 // ---------- 服务器 ----------
@@ -603,8 +567,10 @@ function viewServers(main) {
   statsEl.append(...stats.map(({ button }) => button));
 
   main.append(
-    pageHeading('服务器', '',
-      canWrite() && h('button', { class: 'btn primary', onclick: () => serverDialog() }, '添加服务器')),
+    pageHeading('服务器', '', h('div', { class: 'toolbar' },
+      canWrite() && h('button', { class: 'btn', onclick: () => openServerImportDialog(opsCtx(), draw) }, '批量导入'),
+      h('button', { class: 'btn', onclick: () => exportServersJson(state.servers) }, '导出清单'),
+      canWrite() && h('button', { class: 'btn primary', onclick: () => serverDialog() }, '添加服务器'))),
     statsEl,
     h('div', { class: 'toolbar server-filters' },
       search, groupSel, statusSel, clearFilters, h('span', { class: 'spacer' }),
@@ -633,7 +599,7 @@ function viewServers(main) {
   }
 
   function matchesStatus(server, filter) {
-    return !filter || (filter === 'upgrade' ? server.status.state === 'online' && !!server.status.upgrade?.newVersion : server.status.state === filter);
+    return !filter || (filter === 'upgrade' ? server.status.state === 'online' && Boolean(availableUpgrade(server.status.upgrade)) : server.status.state === filter);
   }
 
   function syncSelection() {
@@ -647,8 +613,8 @@ function viewServers(main) {
     maintenanceBtn.title = count ? `对已勾选的 ${count} 台服务器执行运维` : '请先勾选服务器';
     selectionEl.classList.toggle('has-selection', count > 0);
     upgradeBtn.textContent = count ? `升级所选（${count}）` : clearFilters.hidden ? '批量升级' : '升级当前筛选结果';
-    upgradeBtn.disabled = !visible().some((server) => matchesStatus(server, 'upgrade') && (!count || state.selected.has(server.id)));
-    upgradeBtn.title = upgradeBtn.disabled ? '当前范围暂无可升级的在线服务器' : '';
+    upgradeBtn.disabled = !visible().some((server) => server.status.state === 'online' && (!count || state.selected.has(server.id)));
+    upgradeBtn.title = upgradeBtn.disabled ? '当前范围暂无在线服务器' : '';
     selectionLabel.textContent = count ? `已选择 ${count} 台，共显示 ${boxes.size} 台` : `当前显示 ${boxes.size} / ${state.servers.length} 台`;
   }
 
@@ -701,6 +667,12 @@ function viewServers(main) {
       onchange: () => { box.checked ? state.selected.add(s.id) : state.selected.delete(s.id); syncSelection(); },
     });
     boxes.set(s.id, box);
+    const nextVer = on ? availableUpgrade(st.upgrade) : '';
+    const verTitle = [
+      st.upgrade?.newVersion && `分支推荐：${st.upgrade.newVersion}`,
+      st.upgrade?.latestVersion && `最新稳定：${st.upgrade.latestVersion}`,
+      st.upgrade?.testVersion && `测试版：${st.upgrade.testVersion}`,
+    ].filter(Boolean).join('\n');
     return h('tr', null,
       h('td', null, box),
       h('td', { class: 'name-cell' },
@@ -711,7 +683,7 @@ function viewServers(main) {
         : h('span', { class: `badge ${st.state === 'offline' ? 'bad' : ''}`, title: st.error || '' }, st.state === 'offline' ? '离线' : '待检查'),
       !on && st.error && h('div', { class: 'server-error muted', title: st.error }, st.error)),
       h('td', { class: 'num server-detail-column' }, st.version || '-', ' ',
-        on && st.upgrade?.newVersion && h('span', { class: 'badge warn', title: `可升级到 ${st.upgrade.newVersion}` }, `→ ${st.upgrade.newVersion}`)),
+        nextVer && h('span', { class: 'badge warn', title: verTitle || `可升级到 ${nextVer}` }, `→ ${nextVer}`)),
       h('td', { class: 'wrap server-secondary-column', title: [st.os, st.arch, st.kernel].filter(Boolean).join(' / ') }, on ? st.os || '-' : '-'),
       h('td', { class: 'server-detail-column' }, on ? meter(st.cpu, `${st.cpuCores} 核`) : '-'),
       h('td', { class: 'server-detail-column' }, on ? meter(st.mem?.percent, `${fmtBytes(st.mem?.used)} / ${fmtBytes(st.mem?.total)}`) : '-'),
@@ -777,25 +749,9 @@ function viewServers(main) {
 
   function upgradeDialog() {
     const candidates = visible().filter((s) => state.selected.has(s.id));
-    const pool = candidates.length ? candidates : visible();
-    const targets = pool.filter((s) => s.status.state === 'online' && s.status.upgrade?.newVersion);
-    if (!targets.length) return toast(candidates.length ? '所选服务器没有可用更新' : '没有可升级的服务器，可先点击“检查更新”');
-    const channel = h('select', null,
-      h('option', { value: 'new' }, '面板推荐的升级版本（上表目标版本）'),
-      h('option', { value: 'latest' }, '面板给出的最新版本（latestVersion）'));
-    modal('批量升级 1Panel', h('div', null,
-      h('p', null, `将升级以下 ${targets.length} 台服务器。升级期间面板会重启，面板页面短暂不可用，已运行的容器和网站不受影响。`),
-      h('table', null,
-        h('thead', null, h('tr', null, h('th', null, '服务器'), h('th', null, '当前版本'), h('th', null, '目标版本'))),
-        h('tbody', null, targets.map((s) => h('tr', null, h('td', null, s.name), h('td', null, s.status.version), h('td', null, s.status.upgrade.newVersion))))),
-      h('div', { style: { marginTop: '14px' } }, field('升级通道', channel))),
-    [{
-      label: `升级 ${targets.length} 台`,
-      onClick: async () => {
-        const job = await api('POST', '/api/upgrade', { serverIds: targets.map((s) => s.id), channel: channel.value });
-        location.hash = `#/jobs?job=${encodeURIComponent(job.id)}`;
-      },
-    }], { wide: true });
+    const pool = (candidates.length ? candidates : visible()).filter((s) => s.status.state === 'online');
+    if (!pool.length) return toast(candidates.length ? '所选服务器均不在线' : '当前没有在线的服务器');
+    openUpgradeDialog(opsCtx(), pool, draw);
   }
 
   const tick = () => loadServers().then(draw).catch((e) => { if (main.isConnected) toast(e.message, true); });
@@ -830,14 +786,16 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
   const stateSel = h('select', { 'aria-label': '状态', hidden: tab !== 'containers', onchange: () => reload() },
     [['all', '全部状态'], ['running', '运行中'], ['exited', '已停止'], ['paused', '已暂停'], ['restarting', '重启中'], ['created', '已创建']]
       .map(([value, label]) => h('option', { value }, label)));
-  const search = h('input', { type: 'search', 'aria-label': '按名称搜索容器或编排', placeholder: '按名称搜索',
+  const unusedOnlyBox = h('input', { type: 'checkbox', onchange: () => { rememberFilters(); draw(); } });
+  const unusedWrap = h('label', { class: 'check ops-unused-toggle', hidden: tab !== 'images' }, unusedOnlyBox, '仅看未使用镜像');
+  const search = h('input', { type: 'search', 'aria-label': '按名称或标识筛选', placeholder: tab === 'images' ? '按镜像标签 / ID 过滤' : '按名称搜索',
     oninput: scheduleSearch, oncompositionend: scheduleSearch });
   const tabsEl = h('div', { class: 'tabs', hidden: !!server });
   const batchEl = h('div', { class: 'toolbar container-selection' });
   const listEl = h('div', { class: 'card' });
   const selectionLabel = h('span', { class: 'muted', role: 'status' });
   const batchActions = h('span', { class: 'toolbar' });
-  const allBox = h('input', { type: 'checkbox', 'aria-label': '选择当前结果全部容器', onchange: () => {
+  const allBox = h('input', { type: 'checkbox', 'aria-label': '选择当前结果全部条目', onchange: () => {
     if (!ready) return;
     for (const [key, value] of visibleContainers) allBox.checked ? picked.set(key, value) : picked.delete(key);
     syncSelection();
@@ -846,7 +804,13 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
   const clearFilters = h('button', { type: 'button', class: 'btn link', onclick: () => {
     search.value = '';
     stateSel.value = 'all';
-    reload();
+    unusedOnlyBox.checked = false;
+    if (tab === 'images') {
+      rememberFilters();
+      draw();
+    } else {
+      reload();
+    }
     search.focus();
   } }, '清除筛选');
   const deployButton = h('button', { class: 'btn primary', hidden: tab !== 'composes', onclick: () => composeDialog() }, '部署 Compose');
@@ -855,21 +819,29 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     tabsEl,
     h('div', { class: 'toolbar container-actions', hidden: !canWrite() },
       h('span', { class: 'spacer' }),
+      canWrite() && h('button', { type: 'button', class: 'btn', onclick: () => {
+        const targetScope = server?.id || (scope !== 'all' ? scope : '');
+        location.hash = targetScope ? `#/maintenance?tab=docker&server=${encodeURIComponent(targetScope)}` : '#/maintenance?tab=docker';
+      } }, '清理 Docker'),
       canWrite() && h('button', { class: 'btn', onclick: () => pullDialog() }, '拉取镜像'),
       canWrite() && deployButton, canWrite() && createButton),
     h('form', { class: 'toolbar container-filters', onsubmit: (event) => { event.preventDefault(); reload(); } },
-      serverSel, stateSel, search, h('button', { type: 'submit', class: 'btn' }, '搜索'), clearFilters,
+      serverSel, stateSel, unusedWrap, search, h('button', { type: 'submit', class: 'btn' }, '搜索'), clearFilters,
       h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn', onclick: () => reload() }, '刷新列表')),
     fill(batchEl, selectionLabel, h('span', { class: 'spacer' }), batchActions, clearSelection),
     listEl);
 
   function rememberFilters() {
-    state.containerFilters.set(filterKey(), { name: search.value, status: stateSel.value });
-    clearFilters.hidden = !search.value && stateSel.value === 'all';
+    state.containerFilters.set(filterKey(), { name: search.value, status: stateSel.value, unusedOnly: unusedOnlyBox.checked });
+    clearFilters.hidden = !search.value && stateSel.value === 'all' && !unusedOnlyBox.checked;
   }
 
   function scheduleSearch(event) {
     rememberFilters();
+    if (tab === 'images') {
+      if (ready) draw();
+      return;
+    }
     invalidate('正在筛选…');
     clearTimeout(searchTimer);
     if (!event.isComposing) searchTimer = setTimeout(reload, 300);
@@ -879,14 +851,17 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     const filter = state.containerFilters.get(filterKey());
     search.value = filter?.name || '';
     stateSel.value = filter?.status || 'all';
+    unusedOnlyBox.checked = !!filter?.unusedOnly;
     stateSel.hidden = tab !== 'containers';
-    clearFilters.hidden = !search.value && stateSel.value === 'all';
+    unusedWrap.hidden = tab !== 'images';
+    search.placeholder = tab === 'images' ? '按镜像标签 / ID 过滤' : '按名称搜索';
+    clearFilters.hidden = !search.value && stateSel.value === 'all' && !unusedOnlyBox.checked;
   }
 
   function drawTabs() {
     deployButton.hidden = tab !== 'composes';
     createButton.hidden = tab !== 'containers';
-    fill(tabsEl, [['containers', '容器'], ['composes', 'Compose 编排']].map(([id, label]) =>
+    fill(tabsEl, [['containers', '容器'], ['composes', 'Compose 编排'], ['images', '本地镜像']].map(([id, label]) =>
       h('button', { class: id === tab ? 'active' : '', 'aria-current': id === tab ? 'page' : null, onclick: () => {
         rememberFilters();
         tab = id;
@@ -915,7 +890,8 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     invalidate('加载中…');
     const version = requestVersion;
     try {
-      const query = new URLSearchParams({ server: scope, name: search.value.trim() });
+      const query = new URLSearchParams({ server: scope });
+      if (tab !== 'images') query.set('name', search.value.trim());
       if (tab === 'containers') query.set('state', stateSel.value);
       const result = await api('GET', `/api/${tab}?${query}`);
       if (!main.isConnected || version !== requestVersion) return;
@@ -924,7 +900,7 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
       draw();
     } catch (error) {
       if (main.isConnected && version === requestVersion) {
-        selectionLabel.textContent = '查询失败，请刷新列表后选择容器';
+        selectionLabel.textContent = '查询失败，请刷新列表后操作';
         fill(listEl, h('div', { class: 'empty', role: 'status' }, error.message));
       }
     }
@@ -934,15 +910,26 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     boxes.clear();
     visibleContainers.clear();
     const errors = groups.filter((group) => group.error);
-    const rows = groups.flatMap((group) => (group.items || []).map((item) => tab === 'containers' ? containerRow(group, item) : composeRow(group, item)));
-    const head = tab === 'containers'
-      ? [...(canWrite() ? [allBox] : []), ...(!server ? ['服务器'] : []), '名称', '镜像', '状态', '端口', '运行时长', '来源', '操作']
-      : [...(!server ? ['服务器'] : []), '名称', '容器', '路径', '创建时间', '操作'];
+    let rows;
+    let head;
+    if (tab === 'images') {
+      const q = search.value.trim().toLowerCase();
+      const onlyUnused = unusedOnlyBox.checked;
+      rows = groups.flatMap((group) => (group.items || [])
+        .filter((img) => (!onlyUnused || !img.isUsed) && (!q || String(img.id || '').toLowerCase().includes(q) || (img.tags || []).some((t) => String(t).toLowerCase().includes(q))))
+        .map((img) => imageRow(group, img)));
+      head = [...(canWrite() ? [allBox] : []), ...(!server ? ['服务器'] : []), '镜像标签', '镜像 ID', '大小', '使用状态', '创建时间', ...(canWrite() ? ['操作'] : [])];
+    } else {
+      rows = groups.flatMap((group) => (group.items || []).map((item) => tab === 'containers' ? containerRow(group, item) : composeRow(group, item)));
+      head = tab === 'containers'
+        ? [...(canWrite() ? [allBox] : []), ...(!server ? ['服务器'] : []), '名称', '镜像', '状态', '端口', '运行时长', '来源', '操作']
+        : [...(!server ? ['服务器'] : []), '名称', '容器', '路径', '创建时间', '操作'];
+    }
     fill(listEl,
       errors.length > 0 && h('div', { class: 'banner' }, errors.map((group) => h('div', null, `${group.serverName}：${group.error}`))),
       h('table', { class: 'container-table' },
         h('thead', null, h('tr', null, head.map((label) => h('th', {
-          class: ['服务器', '镜像', '端口', '运行时长', '来源', '路径', '创建时间'].includes(label) ? 'container-detail-column' : null,
+          class: ['服务器', '镜像', '镜像 ID', '端口', '运行时长', '来源', '路径', '创建时间'].includes(label) ? 'container-detail-column' : null,
         }, label)))),
         h('tbody', null, rows.length ? rows : h('tr', null, h('td', { colSpan: head.length, class: 'empty' }, '没有符合当前筛选的结果')))));
     syncSelection();
@@ -954,9 +941,16 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     allBox.disabled = !ready || boxes.size === 0;
     allBox.checked = boxes.size > 0 && picked.size === boxes.size;
     allBox.indeterminate = picked.size > 0 && !allBox.checked;
-    batchEl.hidden = tab !== 'containers' || !canWrite();
+    batchEl.hidden = (tab !== 'containers' && tab !== 'images') || !canWrite();
     clearSelection.hidden = picked.size === 0;
     selectionLabel.textContent = !ready ? '等待查询结果' : `已选择 ${picked.size} / ${boxes.size} 个当前结果`;
+    if (tab === 'images') {
+      fill(batchActions, picked.size > 0 && h('button', {
+        class: 'btn small danger',
+        onclick: busy(() => removeImagesDialog([...picked.values()])),
+      }, `批量删除镜像（${picked.size}）`));
+      return;
+    }
     const targets = () => {
       const byServer = new Map();
       for (const [key, value] of picked) {
@@ -966,6 +960,59 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     };
     fill(batchActions, picked.size > 0 && [['start', '启动'], ['stop', '停止'], ['restart', '重启']].map(([operation, label]) =>
       h('button', { class: 'btn small', onclick: busy(() => operate(targets(), operation, `${picked.size} 个容器`)) }, label)));
+  }
+
+  async function removeImagesDialog(items) {
+    if (!items.length) return;
+    const hasUsed = items.some((x) => x.isUsed);
+    const forceBox = h('input', { type: 'checkbox' });
+    let ok = false;
+    await new Promise((resolve) => {
+      modal('删除本地镜像', h('div', null,
+        h('p', null, `即将删除以下 ${items.length} 个镜像：`),
+        h('ul', { class: 'ops-import-list' }, items.slice(0, 10).map((x) => h('li', null, `${x.serverName} · ${x.label}`)),
+          items.length > 10 && h('li', { class: 'muted' }, `等共 ${items.length} 个镜像`)),
+        hasUsed && h('p', { class: 'banner' }, '提示：所选镜像中包含标记为“使用中”的镜像，未勾选强制删除时面板可能会拒绝删除。'),
+        check('强制删除（force，移除多标签或被引用镜像）', forceBox)),
+      [{ label: '确认删除', danger: true, onClick: () => { ok = true; } }]);
+      const root = $('#modal-root').lastElementChild;
+      new MutationObserver((_, obs) => {
+        if (!root.isConnected) { obs.disconnect(); resolve(); }
+      }).observe($('#modal-root'), { childList: true });
+    });
+    if (!ok || !main.isConnected) return;
+    const byServer = new Map();
+    for (const item of items) {
+      byServer.set(item.serverId, [...(byServer.get(item.serverId) || []), item.id]);
+    }
+    const targets = [...byServer].map(([serverId, ids]) => ({ serverId, ids }));
+    showJob(await api('POST', '/api/images/remove', { targets, force: forceBox.checked }));
+    await reload();
+  }
+
+  function imageRow(group, img) {
+    const key = `${group.serverId}\n${img.id}`;
+    const shortId = String(img.id || '').replace(/^sha256:/, '').slice(0, 12) || '-';
+    const tagText = img.tags?.length ? img.tags.join(', ') : '<none>';
+    const target = { serverId: group.serverId, serverName: group.serverName, id: img.id, label: img.tags?.[0] || shortId, isUsed: !!img.isUsed };
+    visibleContainers.set(key, target);
+    const box = h('input', {
+      type: 'checkbox',
+      'aria-label': `选择镜像 ${target.label}`,
+      onchange: () => { box.checked ? picked.set(key, target) : picked.delete(key); syncSelection(); },
+    });
+    boxes.set(key, box);
+    return h('tr', null,
+      canWrite() && h('td', null, box),
+      !server && h('td', { class: 'container-detail-column' }, h('a', { href: serverHref(group.serverId, 'images') }, group.serverName)),
+      h('td', { class: 'container-name mono', title: tagText }, tagText,
+        !server && h('div', { class: 'container-mobile-detail' }, h('a', { href: serverHref(group.serverId, 'images') }, group.serverName))),
+      h('td', { class: 'mono container-detail-column', title: img.id }, shortId),
+      h('td', { class: 'num' }, fmtBytes(img.size)),
+      h('td', null, img.isUsed ? h('span', { class: 'badge ok' }, '使用中') : h('span', { class: 'badge' }, '未使用')),
+      h('td', { class: 'num container-detail-column' }, img.createdAt || '-'),
+      canWrite() && h('td', { class: 'actions' },
+        h('button', { class: 'btn link danger', onclick: busy(() => removeImagesDialog([target])) }, '删除')));
   }
 
   function validTargets(targets) {
@@ -994,6 +1041,7 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
         ['服务器', group.serverName], ['镜像', container.imageName], ['状态', STATE_LABEL[container.state] || '未知状态'],
         ['端口', (container.ports || []).join('\n')], ['运行时长', container.runTime], ['来源', source],
       ]),
+      h('button', { class: 'btn', onclick: () => { close(); openContainerLogsModal(opsCtx(), group.serverId, group.serverName, container.name, 'container'); } }, '查看日志'),
       canWrite() && [
         h('button', { class: 'btn', onclick: busy(async () => { close(); await operate(target, 'restart', container.name); }) }, '重启容器'),
         h('button', { class: 'btn', onclick: () => { close(); upgradeContainerDialog(group, container); } }, '升级镜像'),
@@ -1031,7 +1079,9 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
         h('button', { class: 'btn link', onclick: busy(() => operate([{ serverId: group.serverId, names: [container.name] }], running ? 'stop' : 'start', container.name)) }, running ? '停止' : '启动'),
         !container.isFromApp && !container.isFromCompose && h('button', { class: 'btn link', onclick: busy(() =>
           openContainerSettings({ api, h, field, check, modal, toast, showJob, isActive: () => main.isConnected }, group, container, reload)) }, '编辑设置'),
-      ], h('button', { class: 'btn link', 'aria-label': `${canWrite() ? '更多操作' : '容器详情'} ${container.name}`, onclick: () => containerMore(group, container) }, canWrite() ? '更多' : '详情')));
+      ],
+      h('button', { class: 'btn link', onclick: () => openContainerLogsModal(opsCtx(), group.serverId, group.serverName, container.name, 'container') }, '日志'),
+      h('button', { class: 'btn link', 'aria-label': `${canWrite() ? '更多操作' : '容器详情'} ${container.name}`, onclick: () => containerMore(group, container) }, canWrite() ? '更多' : '详情')));
   }
 
   async function operateCompose(group, compose, operation, label, danger = false) {
@@ -1049,6 +1099,7 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
         ['服务器', group.serverName], ['运行 / 全部容器', `${compose.runningCount ?? 0} / ${compose.containerCount ?? 0}`],
         ['路径', compose.path], ['创建时间', compose.createdAt], ['来源', compose.createdBy === 'Apps' ? '应用商店' : compose.createdBy],
       ]),
+      compose.path && h('button', { class: 'btn', onclick: () => { close(); openContainerLogsModal(opsCtx(), group.serverId, group.serverName, compose.path, 'compose'); } }, '查看日志'),
       canWrite() && [
         h('button', { class: 'btn', onclick: busy(async () => { close(); await operateCompose(group, compose, 'restart', '重启'); }) }, '重启编排'),
         h('button', { class: 'btn', onclick: busy(async () => { close(); await operateCompose(group, compose, 'stop', '停止'); }) }, '停止编排'),
@@ -1148,7 +1199,7 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
     const picker = targetPicker();
     const image = h('input', { type: 'text', placeholder: 'redis:7' });
     modal(server ? '拉取镜像' : '批量拉取镜像', h('div', null, block('目标服务器', picker.el), field('镜像', image)),
-      [{ label: '拉取', onClick: async () => showJob(await api('POST', '/api/images/pull', { serverIds: picker.value(), image: image.value.trim() })) }]);
+      [{ label: '拉取', onClick: async () => { showJob(await api('POST', '/api/images/pull', { serverIds: picker.value(), image: image.value.trim() })); if (tab === 'images') await reload(); } }]);
   }
 
   (async () => {
@@ -1222,9 +1273,21 @@ function viewJobs(main) {
           h('span', { class: `badge ${JOB_BADGE[job.status][1]}` }, JOB_BADGE[job.status][0]),
           h('span', { class: 'muted' }, `成功 ${ok} · 失败 ${failed} · 共 ${job.items.length}`),
           h('span', { class: 'spacer' }), h('time', { dateTime: job.createdAt }, fmtTime(job.createdAt)));
+        const failedIds = job.status === 'failed' && job.retry && canWrite()
+          ? [...new Set(job.items.filter((i) => i.status === 'failed').map((i) => i.serverId).filter(Boolean))]
+          : [];
         fill(card.content,
           h('div', { class: 'toolbar job-meta' },
             h('span', { class: 'muted' }, `操作用户 ${job.user}`), h('span', { class: 'spacer' }),
+            failedIds.length > 0 && h('button', {
+              type: 'button',
+              class: 'btn small',
+              onclick: busy(async () => {
+                if (!await confirmDialog('重试失败服务器', `确定重新对失败的 ${failedIds.length} 台服务器执行“${job.title}”吗？`, { label: '确认重试' })) return;
+                const nextJob = await api('POST', job.retry.endpoint, { ...(job.retry.payload || {}), serverIds: failedIds });
+                location.hash = `#/jobs?job=${encodeURIComponent(nextJob.id)}`;
+              }),
+            }, `重试失败服务器（${failedIds.length} 台）`),
             h('a', { href: `#/jobs?job=${encodeURIComponent(job.id)}` }, '定位此任务')),
           jobTable(job));
         for (const [index, output] of [...card.content.querySelectorAll('.job-output')].entries()) {
@@ -1260,20 +1323,40 @@ function viewJobs(main) {
 }
 
 // ---------- 操作日志 ----------
-async function viewAudit(main) {
-  main.append(pageHeading('操作日志'));
+function viewAudit(main) {
+  let list = [];
+  const search = h('input', { type: 'search', placeholder: '搜索时间 / 用户 / IP / 操作 / 详情', 'aria-label': '搜索操作日志', oninput: draw });
+  const countEl = h('span', { class: 'muted', role: 'status' });
   const card = h('div', { class: 'card' }, h('div', { class: 'empty' }, '加载中…'));
-  main.append(card);
-  try {
-    const list = await api('GET', '/api/audit');
+  main.append(
+    pageHeading('操作日志'),
+    h('div', { class: 'toolbar server-filters' },
+      search,
+      countEl,
+      h('span', { class: 'spacer' }),
+      h('button', { type: 'button', class: 'btn', onclick: busy(load) }, '刷新')),
+    card);
+
+  function draw() {
+    if (!main.isConnected) return;
+    const q = search.value.trim().toLowerCase();
+    const rows = q
+      ? list.filter((a) => [a.time, fmtTime(a.time), a.user, a.ip, a.action, a.detail]
+        .some((v) => String(v || '').toLowerCase().includes(q)))
+      : list;
+    countEl.textContent = q ? `匹配 ${rows.length} / ${list.length} 条` : `共 ${list.length} 条`;
     fill(card, h('table', null,
       h('thead', null, h('tr', null, ['时间', '用户', '来源 IP', '操作', '详情'].map((t) => h('th', null, t)))),
-      h('tbody', null, list.length
-        ? list.map((a) => h('tr', null, h('td', { class: 'num' }, fmtTime(a.time)), h('td', null, a.user), h('td', { class: 'mono' }, a.ip), h('td', null, a.action), h('td', null, a.detail)))
-        : h('tr', null, h('td', { colSpan: 5, class: 'empty' }, '暂无记录')))));
-  } catch (e) {
-    fill(card, h('div', { class: 'empty' }, e.message));
+      h('tbody', null, rows.length
+        ? rows.map((a) => h('tr', null, h('td', { class: 'num' }, fmtTime(a.time)), h('td', null, a.user), h('td', { class: 'mono' }, a.ip), h('td', null, a.action), h('td', null, a.detail)))
+        : h('tr', null, h('td', { colSpan: 5, class: 'empty' }, list.length ? '没有匹配的操作日志' : '暂无记录')))));
   }
+
+  async function load() {
+    list = await api('GET', '/api/audit');
+    draw();
+  }
+  load().catch((e) => { if (main.isConnected) fill(card, h('div', { class: 'empty' }, e.message)); });
 }
 
 // ---------- 启动 ----------

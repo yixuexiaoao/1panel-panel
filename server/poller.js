@@ -67,8 +67,10 @@ export function createPoller(cfg, store) {
       const up = await settle(api.upgradeInfo(s));
       status.upgrade = {
         checkedAt: new Date().toISOString(),
-        newVersion: up.ok ? up.v?.newVersion || '' : '',
-        latestVersion: up.ok ? up.v?.latestVersion || '' : '',
+        newVersion: up.ok ? String(up.v?.newVersion || '') : '',
+        latestVersion: up.ok ? String(up.v?.latestVersion || '') : '',
+        testVersion: up.ok ? String(up.v?.testVersion || '') : '',
+        releaseNote: up.ok ? String(up.v?.releaseNote || '').slice(0, 65536) : '',
         error: up.ok ? '' : up.e.message,
       };
     }

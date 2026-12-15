@@ -23,10 +23,22 @@ const AUTH_MSG = {
  * state.auth 可在测试中修改：enabled（API 开关）、ipAllowed（白名单）、clockOffsetSec（面板时钟偏移）、
  * html（模拟地址指向了网页 / 反向代理登录页）。
  */
-export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0.6', upgradeDelayMs = 150 } = {}) {
+export function createMockPanel({
+  apiKey,
+  version = 'v2.0.5',
+  newVersion = 'v2.0.6',
+  latestVersion = newVersion,
+  testVersion = '',
+  releaseNote = '### 更新说明\n- 优化系统稳定性与修复已知问题',
+  upgradeDelayMs = 150,
+} = {}) {
+  const isoDays = (days) => new Date(Date.now() + days * 86400_000 + 12 * 3600_000).toISOString();
   const state = {
     version,
     newVersion,
+    latestVersion,
+    testVersion,
+    releaseNote,
     clock: { offsetMs: 12_000, syncError: '' },
     auth: { enabled: true, ipAllowed: true, clockOffsetSec: 0, html: false },
     calls: [],
@@ -35,6 +47,47 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
       { name: 'redis', containerID: 'b'.repeat(64), imageName: 'redis:7', state: 'exited', ports: [], runTime: 'Exited', isFromApp: true, appName: 'redis', isFromCompose: false },
     ],
     containerSpecs: new Map(),
+    containerLogs: [
+      '2026-01-01T10:00:00.000000000Z [INFO] service started',
+      '2026-01-01T10:00:01.000000000Z [INFO] listening on :80',
+      '2026-01-01T10:00:05.000000000Z [WARN] upstream slow response',
+    ].join('\n'),
+    images: [
+      { id: 'sha256:111111111111', tags: ['nginx:1.27'], size: 187_000_000, isUsed: true, createdAt: '2026-01-01 00:00:00' },
+      { id: 'sha256:222222222222', tags: ['alpine:3.19'], size: 7_800_000, isUsed: false, createdAt: '2026-01-02 00:00:00' },
+    ],
+    ssls: [
+      {
+        id: 1,
+        primaryDomain: 'soon.example.com',
+        domains: 'www.soon.example.com',
+        provider: 'letsEncrypt',
+        status: 'applied',
+        autoRenew: true,
+        startDate: isoDays(-83),
+        expireDate: isoDays(7),
+        message: '',
+        description: '即将到期证书',
+        organization: "Let's Encrypt",
+        privateKey: 'MOCK-PRIVATE-KEY-DO-NOT-LEAK',
+        pem: 'MOCK-PEM-DO-NOT-LEAK',
+      },
+      {
+        id: 2,
+        primaryDomain: 'ok.example.com',
+        domains: '',
+        provider: 'letsEncrypt',
+        status: 'applied',
+        autoRenew: true,
+        startDate: isoDays(-15),
+        expireDate: isoDays(75),
+        message: '',
+        description: '正常证书',
+        organization: "Let's Encrypt",
+        privateKey: 'MOCK-PRIVATE-KEY-DO-NOT-LEAK',
+        pem: 'MOCK-PEM-DO-NOT-LEAK',
+      },
+    ],
     composes: [],
     files: [],
     favorites: [],
@@ -139,8 +192,18 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
             exited: state.containers.filter((c) => c.state === 'exited').length,
             containerCount: state.containers.length,
           });
-        case 'GET /core/settings/upgrade':
-          return ok(res, state.version === state.newVersion ? { newVersion: '', latestVersion: '' } : { newVersion: state.newVersion, latestVersion: state.newVersion });
+        case 'GET /core/settings/upgrade': {
+          const same = (a, b) => Boolean(a && b) && String(a).replace(/^v/i, '') === String(b).replace(/^v/i, '');
+          return ok(res, {
+            newVersion: same(state.version, state.newVersion) ? '' : state.newVersion,
+            latestVersion: same(state.version, state.latestVersion) ? '' : state.latestVersion,
+            testVersion: same(state.version, state.testVersion) ? '' : state.testVersion,
+            releaseNote: state.releaseNote,
+          });
+        }
+        case 'POST /core/settings/upgrade/notes':
+          if (!body.version) return fail(res, 400, 'version required');
+          return ok(res, state.releaseNotes?.[body.version] ?? state.releaseNote);
         case 'POST /core/settings/upgrade':
           if (!body.version) return fail(res, 400, 'version required');
           setTimeout(() => (state.version = body.version), upgradeDelayMs).unref();
@@ -201,9 +264,83 @@ export function createMockPanel({ apiKey, version = 'v2.0.5', newVersion = 'v2.0
           if (state.containers.some((c) => c.name === body.name)) return fail(res, 500, '容器名称已存在');
           state.containers.push({ name: body.name, containerID: crypto.randomBytes(32).toString('hex'), imageName: body.image, state: 'running', ports: body.exposedPorts.map((p) => `${p.hostPort}->${p.containerPort}/${p.protocol}`), runTime: 'Up 1 second', isFromApp: false, isFromCompose: false });
           return ok(res);
+        case 'POST /containers/download/log': {
+          if (!body.container || !['container', 'compose'].includes(body.containerType)) {
+            return fail(res, 400, 'container/containerType required');
+          }
+          if (state.containerLogError) {
+            return fail(res, state.containerLogErrorStatus || 500, state.containerLogError);
+          }
+          let text = String(state.containerLogs ?? '');
+          if (body.timestamp === false || (Number.isInteger(body.tail) && body.tail > 0)) {
+            let logLines = text.split('\n');
+            if (body.timestamp === false) {
+              logLines = logLines.map((line) => line.replace(/^\d{4}-\d{2}-\d{2}T\S+\s+/, ''));
+            }
+            if (Number.isInteger(body.tail) && body.tail > 0 && logLines.length > body.tail) {
+              logLines = logLines.slice(-body.tail);
+            }
+            text = logLines.join('\n');
+          }
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end(text);
+        }
+        case 'POST /containers/image/search': {
+          for (const k of ['page', 'pageSize', 'orderBy', 'order']) if (!body[k]) return fail(res, 400, `${k} required`);
+          const q = String(body.name || '').toLowerCase();
+          const items = state.images.filter((img) =>
+            !q || (img.tags || []).some((t) => t.toLowerCase().includes(q)) || String(img.id || '').toLowerCase().includes(q));
+          return ok(res, { total: items.length, items });
+        }
+        case 'POST /containers/image/remove': {
+          if (!body.taskID || !Array.isArray(body.names) || !body.names.length) {
+            return fail(res, 400, 'taskID/names required');
+          }
+          return submitFileTask(res, body, () => {
+            const targetSet = new Set(body.names);
+            const matched = state.images.filter((img) => targetSet.has(img.id) || (img.tags || []).some((t) => targetSet.has(t)));
+            if (!body.force && matched.some((img) => img.isUsed)) {
+              state.fileTasks.find((task) => task.id === body.taskID).errorMsg = '镜像正在被容器使用';
+              return false;
+            }
+            state.images = state.images.filter((img) => !matched.includes(img));
+            return true;
+          });
+        }
+        case 'POST /containers/prune': {
+          if (!body.taskID || !['image', 'container', 'buildcache', 'network', 'volume'].includes(body.pruneType)) {
+            return fail(res, 400, 'taskID/pruneType invalid');
+          }
+          return submitFileTask(res, body, () => {
+            if (body.pruneType === 'image') {
+              state.images = state.images.filter((img) =>
+                img.isUsed || (!body.withTagAll && (img.tags || []).some((t) => t && t !== '<none>:<none>')));
+            }
+            return true;
+          });
+        }
         case 'POST /containers/image/pull':
           if (!Array.isArray(body.imageName) || !body.imageName.length) return fail(res, 400, 'imageName required');
           return ok(res);
+        case 'POST /websites/ssl/search': {
+          for (const k of ['page', 'pageSize', 'orderBy', 'order']) if (!body[k]) return fail(res, 400, `${k} required`);
+          const q = String(body.domain || '').toLowerCase();
+          const items = state.ssls.filter((s) =>
+            !q || String(s.primaryDomain || '').toLowerCase().includes(q) || String(s.domains || '').toLowerCase().includes(q));
+          return ok(res, { total: items.length, items });
+        }
+        case 'POST /websites/ssl/obtain': {
+          if (!Number.isInteger(body.ID) || body.ID <= 0) return fail(res, 400, 'ID required');
+          const cert = state.ssls.find((s) => s.id === body.ID);
+          if (!cert) return fail(res, 404, '证书不存在');
+          if (cert.obtainError || state.sslFailIds?.includes?.(body.ID)) {
+            return fail(res, 500, cert.obtainError || 'ACME 验证失败');
+          }
+          cert.expireDate = isoDays(90);
+          cert.status = 'applied';
+          cert.message = '';
+          return ok(res);
+        }
         case 'POST /containers/compose/search':
           if (!body.page || !body.pageSize) return fail(res, 400, 'page required');
           return ok(res, { total: state.composes.length, items: state.composes });

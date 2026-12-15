@@ -668,6 +668,15 @@ test('只读模式：可查看和刷新，变更操作被拒绝', async () => {
   assert.equal((await call('POST', `/api/servers/${servers[0].id}/files/favorites`, { path: '/sandbox' })).status, 403);
   assert.equal((await call('POST', '/api/commands/run', { serverIds: [servers[0].id], script: 'echo test' })).status, 403);
   assert.equal((await call('POST', '/api/containers/operate', { operation: 'stop', targets: [] })).status, 403);
+  assert.equal((await call('POST', '/api/upgrade/check', { serverIds: [servers[0].id] })).status, 200);
+  assert.equal((await call('POST', '/api/upgrade/notes', { serverId: servers[0].id, version: 'v2.0.6' })).status, 200);
+  assert.equal((await call('GET', '/api/ssl')).status, 200);
+  assert.equal((await call('GET', '/api/images')).status, 200);
+  assert.equal((await call('GET', `/api/servers/${servers[0].id}/containers/logs?type=container&name=nginx`)).status, 200);
+  assert.equal((await call('POST', '/api/servers/import', { items: [] })).status, 403);
+  assert.equal((await call('POST', '/api/ssl/renew', { targets: [] })).status, 403);
+  assert.equal((await call('POST', '/api/images/remove', { targets: [] })).status, 403);
+  assert.equal((await call('POST', '/api/containers/prune', { serverIds: [servers[0].id], pruneType: 'image' })).status, 403);
 });
 
 test('操作日志有记录，静态资源与安全响应头正常', async () => {
@@ -680,6 +689,9 @@ test('操作日志有记录，静态资源与安全响应头正常', async () =>
   const module = await fetch(base + '/server-tools.js');
   assert.equal(module.status, 200);
   assert.match(module.headers.get('content-type'), /^text\/javascript/);
+  const opsCenter = await fetch(base + '/ops-center.js');
+  assert.equal(opsCenter.status, 200);
+  assert.match(opsCenter.headers.get('content-type'), /^text\/javascript/);
   assert.equal((await fetch(base + '/container-settings.js')).status, 200);
   assert.equal((await fetch(base + '/../package.json')).status, 404);
   assert.equal((await fetch(base + '/server/app.js')).status, 404);

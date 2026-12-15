@@ -18,6 +18,7 @@ export function createJobs() {
       type: meta.type,
       title: meta.title,
       user: meta.user,
+      retry: meta.retry || null,
       createdAt: new Date().toISOString(),
       finishedAt: null,
       status: 'running',
