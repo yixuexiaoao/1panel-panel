@@ -242,7 +242,7 @@ export function createMockPanel({
           });
         }
         case 'POST /containers/operate': {
-          if (!Array.isArray(body.names) || !body.operation) return fail(res, 400, 'names/operation required');
+          if (!body.taskID || !body.names?.length || !Array.isArray(body.names) || !body.operation) return fail(res, 400, 'taskID/names/operation required');
           for (const name of body.names) {
             const c = state.containers.find((x) => x.name === name);
             if (!c) return fail(res, 500, `container ${name} not found`);
@@ -255,7 +255,7 @@ export function createMockPanel({
           return ok(res);
         }
         case 'POST /containers/upgrade': {
-          if (!Array.isArray(body.names) || !body.image) return fail(res, 400, 'names/image required');
+          if (!body.taskID || !body.names?.length || !Array.isArray(body.names) || !body.image) return fail(res, 400, 'taskID/names/image required');
           for (const name of body.names) state.containers.find((x) => x.name === name).imageName = body.image;
           return ok(res);
         }

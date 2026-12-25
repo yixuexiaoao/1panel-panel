@@ -71,7 +71,7 @@ function mergeUpgradeChecks(servers, results) {
       error: r.error ?? '',
       version: r.version ?? s.status.version,
       edition: r.edition ?? s.status.edition,
-      upgrade: r.upgrade ?? s.status.upgrade,
+      upgrade: r.upgrade,
     };
   }
 }
@@ -79,15 +79,11 @@ function mergeUpgradeChecks(servers, results) {
 // ---------- 1. 批量升级 1Panel 弹窗 ----------
 export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
   const { api, h, fill, toast, field, block, check, modal } = ctx;
-  const rawPool = Array.isArray(candidateServers) && candidateServers.length ? candidateServers : ctx.state.servers;
-  let pool = rawPool.filter((s) => s.status?.state === 'online');
-  if (!pool.length) pool = ctx.state.servers.filter((s) => s.status?.state === 'online');
+  const pool = candidateServers.filter((s) => s.status?.state === 'online');
   if (!pool.length) {
     toast('当前没有在线的服务器可升级', true);
     return;
   }
-  const candidateIds = new Set((Array.isArray(candidateServers) && candidateServers.length ? candidateServers : pool).map((s) => s.id));
-
   const upgradableIds = pool.filter((s) => Boolean(availableUpgrade(s.status?.upgrade, 'auto'))).map((s) => s.id);
   const selected = new Set(upgradableIds.length ? upgradableIds : pool.map((s) => s.id));
 
@@ -116,6 +112,11 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
   });
   const tbody = h('tbody');
   const checkBtn = h('button', { type: 'button', class: 'btn small' }, '立即检查更新');
+  const readyBtn = h('button', { type: 'button', class: 'btn small', onclick: () => {
+    selected.clear();
+    for (const s of pool) if (rowStatus(s).ready) selected.add(s.id);
+    drawTable();
+  } }, '仅选可升级');
   const noteBtn = h('button', { type: 'button', class: 'btn small' }, '查看更新日志');
   const summaryHint = h('span', { class: 'muted', role: 'status' });
   let submitBtn = null;
@@ -127,8 +128,10 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
   }
 
   function rowStatus(s) {
+    if (s.status?.state !== 'online') return { label: '离线', cls: 'bad', title: s.status?.error };
     const ch = channelSel.value;
     const target = resolveRowTarget(s);
+    if (ch !== 'custom' && s.status.upgrade?.error) return { label: '检查失败', cls: 'bad', title: s.status.upgrade.error };
     if (ch === 'custom') {
       if (!target) return { target: '', label: '请输入版本号', cls: '', ready: false };
       if (!validVer(target)) return { target, label: '版本号格式无效', cls: 'bad', ready: false };
@@ -143,6 +146,7 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
         title: hasLatest ? `当前分支无推荐更新，最新稳定版为 ${s.status.upgrade.latestVersion}` : '',
       };
     }
+    if (!validVer(target)) return { target, label: '版本号格式无效', cls: 'bad' };
     if (normalizeVer(target) === normalizeVer(s.status?.version)) {
       return { target, label: '已是目标版本', cls: 'ok', ready: false };
     }
@@ -154,8 +158,8 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
   }
 
   function firstNoteCandidate() {
-    const checkedWithVer = pool.find((s) => selected.has(s.id) && (resolveRowTarget(s) || s.status?.upgrade?.releaseNote));
-    return checkedWithVer || pool.find((s) => resolveRowTarget(s) || s.status?.upgrade?.releaseNote) || pool[0];
+    return pool.find((s) => s.status?.state === 'online' && (!selected.size || selected.has(s.id))
+      && (validVer(resolveRowTarget(s)) || s.status.upgrade?.releaseNote));
   }
 
   function syncControls() {
@@ -175,15 +179,13 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
     summaryHint.textContent = `已勾选 ${checkedCount} / ${pool.length} 台，实际可升级 ${readyList.length} 台`;
     if (submitBtn) {
       submitBtn.textContent = readyList.length ? `开始升级（${readyList.length} 台）` : '暂无可升级目标';
-      submitBtn.disabled = readyList.length === 0;
+      submitBtn.disabled = checkBtn.disabled || readyList.length === 0;
     }
-    const noteTarget = firstNoteCandidate();
-    noteBtn.disabled = !noteTarget || (!resolveRowTarget(noteTarget) && !noteTarget.status?.upgrade?.releaseNote);
+    noteBtn.disabled = !firstNoteCandidate();
+    readyBtn.disabled = checkBtn.disabled || !pool.some((s) => rowStatus(s).ready);
   }
 
   function drawTable() {
-    const matched = ctx.state.servers.filter((s) => candidateIds.has(s.id) && s.status?.state === 'online');
-    if (matched.length) pool = matched;
     fill(tbody, pool.map((s) => {
       const st = rowStatus(s);
       const box = h('input', {
@@ -195,7 +197,7 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
           syncControls();
         },
       });
-      const canNote = Boolean(st.target || s.status?.upgrade?.releaseNote);
+      const canNote = s.status?.state === 'online' && Boolean(st.target || s.status?.upgrade?.releaseNote);
       return h('tr', null,
         h('td', null, box),
         h('td', null, s.name, s.group && h('span', { class: 'muted' }, ` · ${s.group}`)),
@@ -213,9 +215,11 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
 
   checkBtn.onclick = async () => {
     checkBtn.disabled = true;
+    syncControls();
     try {
       const results = await api('POST', '/api/upgrade/check', { serverIds: pool.map((s) => s.id) });
-      mergeUpgradeChecks(ctx.state.servers, results);
+      if (!body.isConnected) return;
+      mergeUpgradeChecks(new Set([...pool, ...ctx.state.servers]), results);
       onRefreshed?.();
       drawTable();
       toast('已完成版本更新检查');
@@ -223,6 +227,7 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
       toast(error.message, true);
     } finally {
       checkBtn.disabled = false;
+      syncControls();
     }
   };
 
@@ -240,6 +245,7 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
       h('span', { class: 'muted' }, '升级期间面板会重启并短暂不可用，已运行容器与网站不受影响。'),
       h('span', { class: 'spacer' }),
       checkBtn,
+      readyBtn,
       noteBtn),
     h('div', { class: 'card ops-upgrade-table-wrap' },
       h('table', null,
@@ -263,14 +269,26 @@ export function openUpgradeDialog(ctx, candidateServers, onRefreshed) {
       const ch = channelSel.value;
       const customTarget = ch === 'custom' ? customInput.value.trim() : '';
       if (ch === 'custom' && !validVer(customTarget)) throw new Error('请输入有效的目标版本号（如 v2.5.2）');
-      const job = await api('POST', '/api/upgrade', {
+      const plan = {
         serverIds: targets.map((s) => s.id),
+        expectedVersions: Object.fromEntries(targets.map((s) => [s.id, resolveRowTarget(s)])),
         channel: ch === 'custom' ? 'auto' : ch,
         targetVersion: customTarget,
         rolling: rollingBox.checked,
         stopOnError: stopOnErrorBox.checked,
-      });
-      location.hash = `#/jobs?job=${encodeURIComponent(job.id)}`;
+      };
+      const summary = h('div', null,
+        h('p', null, `共 ${targets.length} 台，${plan.rolling ? '按列表顺序逐台升级' : '并发升级'}，${plan.stopOnError ? '遇错跳过未开始的服务器' : '单台失败后继续'}。升级期间面板会重启。`),
+        h('ol', { class: 'ops-import-list' }, targets.map((s) =>
+          h('li', null, `${s.name} · ${s.status.version || '未知'} → ${plan.expectedVersions[s.id]}`))));
+      if (!await ctx.confirmDialog('确认升级计划', summary, { label: '确认升级' })) return false;
+      body.inert = true;
+      try {
+        const job = await api('POST', '/api/upgrade', plan);
+        if (body.isConnected) location.hash = `#/jobs?job=${encodeURIComponent(job.id)}`;
+      } finally {
+        body.inert = false;
+      }
     },
   }], { wide: true });
 
@@ -377,10 +395,9 @@ function renderUpgradeTab(container, ctx, focusServerId) {
   const openBtn = canWrite() ? h('button', {
     type: 'button',
     class: 'btn primary',
+    disabled: true,
     onclick: () => {
-      const picked = ctx.state.servers.filter((s) => selected.has(s.id) && s.status?.state === 'online');
-      const pool = picked.length ? picked : ctx.state.servers.filter((s) => s.status?.state === 'online');
-      openUpgradeDialog(ctx, pool, draw);
+      openUpgradeDialog(ctx, upgradeScope(), draw);
     },
   }, '打开批量升级') : null;
 
@@ -392,6 +409,10 @@ function renderUpgradeTab(container, ctx, focusServerId) {
     });
   }
 
+  function upgradeScope() {
+    return visibleServers().filter((s) => (!selected.size || selected.has(s.id)) && s.status?.state === 'online');
+  }
+
   function syncChecks() {
     const vis = visibleServers();
     for (const [id, box] of boxes) box.checked = selected.has(id);
@@ -399,9 +420,9 @@ function renderUpgradeTab(container, ctx, focusServerId) {
     allBox.disabled = vis.length === 0;
     allBox.checked = vis.length > 0 && checkedInVis === vis.length;
     allBox.indeterminate = checkedInVis > 0 && checkedInVis < vis.length;
-    const onlineCount = ctx.state.servers.filter((s) => s.status?.state === 'online').length;
-    statusText.textContent = `显示 ${vis.length} / ${ctx.state.servers.length} 台（${onlineCount} 台在线）`;
-    if (openBtn) openBtn.disabled = onlineCount === 0;
+    const count = upgradeScope().length;
+    statusText.textContent = `显示 ${vis.length} / ${ctx.state.servers.length} 台 · 已选 ${checkedInVis} 台 · ${checkedInVis ? '所选' : '当前列表'}在线 ${count} 台`;
+    if (openBtn) openBtn.disabled = count === 0;
   }
 
   function previewNote() {
@@ -421,6 +442,8 @@ function renderUpgradeTab(container, ctx, focusServerId) {
     if (disposed || !container.isConnected) return;
     boxes.clear();
     const list = visibleServers();
+    const visibleIds = new Set(list.map((s) => s.id));
+    for (const id of selected) if (!visibleIds.has(id)) selected.delete(id);
     const rows = list.map((s) => {
       const st = s.status || {};
       const up = st.upgrade || {};

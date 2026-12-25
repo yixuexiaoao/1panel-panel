@@ -488,12 +488,12 @@ function renderServerOverview(main, server) {
   const load = status.load?.map((n) => n == null ? '-' : Number(n).toFixed(2)).join(' / ') || '-';
   const detail = (label, value) => h('div', { class: 'server-fact' }, h('dt', null, label), h('dd', null, value || '-'));
   const nextVer = status.state === 'online' ? availableUpgrade(status.upgrade) : '';
-  main.append(
+  fill(main,
     nextVer && h('div', { class: 'banner ops-upgrade-banner', role: 'status' },
       h('span', null, `发现可用更新：当前 ${status.version || '-'} → ${nextVer}`),
       h('span', { class: 'spacer' }),
       h('button', { type: 'button', class: 'btn small', onclick: () => openUpgradeNoteModal(opsCtx(), server, nextVer) }, '查看更新日志'),
-      canWrite() && h('button', { type: 'button', class: 'btn small primary', onclick: () => openUpgradeDialog(opsCtx(), [server], () => renderShell()) }, '升级面板')),
+      canWrite() && h('button', { type: 'button', class: 'btn small primary', onclick: () => openUpgradeDialog(opsCtx(), [server], () => renderServerOverview(main, server)) }, '升级面板')),
     h('div', { class: 'stats' },
       stat('CPU', status.cpu == null ? '-' : `${status.cpu.toFixed(0)}%`),
       stat('内存', status.mem?.percent == null ? '-' : `${status.mem.percent.toFixed(0)}%`),
@@ -766,6 +766,14 @@ function viewServers(main) {
 const STATE_BADGE = { running: 'ok', exited: 'bad', dead: 'bad', paused: 'warn', restarting: 'warn', created: '' };
 const STATE_LABEL = { running: '运行中', exited: '已停止', dead: '异常退出', paused: '已暂停', restarting: '重启中', created: '已创建', removing: '删除中' };
 
+const containerActions = {
+  start: { label: '启动', states: ['created', 'exited'] },
+  stop: { label: '停止', states: ['running'] },
+  restart: { label: '重启', states: ['running'] },
+  pause: { label: '暂停', states: ['running'] },
+  unpause: { label: '恢复', states: ['paused'] },
+};
+
 function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
   if (!server) main.append(pageHeading('容器与编排', '', h('a', { class: 'btn', href: '#/maintenance' }, '返回运维中心')));
   let tab = initialTab;
@@ -954,15 +962,19 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
       }, `批量删除镜像（${picked.size}）`));
       return;
     }
-    const targets = () => {
-      const byServer = new Map();
-      for (const [key, value] of picked) {
-        if (visibleContainers.has(key)) byServer.set(value.serverId, [...(byServer.get(value.serverId) || []), value.name]);
-      }
-      return [...byServer].map(([serverId, names]) => ({ serverId, names }));
-    };
-    fill(batchActions, picked.size > 0 && [['start', '启动'], ['stop', '停止'], ['restart', '重启']].map(([operation, label]) =>
-      h('button', { class: 'btn small', onclick: busy(() => operate(targets(), operation, `${picked.size} 个容器`)) }, label)));
+    fill(batchActions, picked.size > 0 && Object.entries(containerActions).map(([operation, { label, states }]) => {
+      const items = [...picked.values()].filter((item) => states.includes(item.state));
+      if (!items.length) return null;
+      return h('button', { class: 'btn small', onclick: busy(() => {
+        const byServer = new Map();
+        for (const { serverId, name } of items) {
+          if (!byServer.has(serverId)) byServer.set(serverId, []);
+          byServer.get(serverId).push(name);
+        }
+        const targets = [...byServer].map(([serverId, names]) => ({ serverId, names }));
+        return operate(targets, operation, picked.size);
+      }) }, `${label}（${items.length}）`);
+    }));
   }
 
   async function removeImagesDialog(items) {
@@ -1023,14 +1035,21 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
       target.names.every((name) => visibleContainers.has(`${target.serverId}\n${name}`)));
   }
 
-  async function operate(targets, operation, what) {
+  async function operate(targets, operation, selectedCount = 0) {
     if (!validTargets(targets)) throw new Error('当前结果已变化，请重新选择容器');
-    const risky = ['stop', 'restart', 'kill', 'remove'].includes(operation);
-    const labels = { start: '启动', stop: '停止', restart: '重启', remove: '删除' };
-    if (risky && !(await confirmDialog(`${labels[operation]}容器`,
-      operation === 'remove' ? `确定删除 ${what} 吗？容器内未挂载到主机的数据会丢失，且无法恢复。` : `确定${labels[operation]} ${what} 吗？`,
-      { danger: operation === 'remove', label: labels[operation] }))) return;
-    if (!validTargets(targets)) throw new Error('当前结果已变化，请重新选择容器');
+    const version = requestVersion;
+    const label = operation === 'remove' ? '删除' : containerActions[operation].label;
+    if (selectedCount || !['start', 'unpause'].includes(operation)) {
+      const count = targets.reduce((n, t) => n + t.names.length, 0);
+      const message = h('div', null,
+        h('p', null, `将${label} ${targets.length} 台服务器上的 ${count} 个容器。`),
+        selectedCount > count && h('p', { class: 'muted' }, `另有 ${selectedCount - count} 个容器状态不适用，已排除。`),
+        h('ul', { class: 'ops-import-list' }, targets.map(({ serverId, names }) =>
+          h('li', { class: 'wrap' }, `${groups.find((g) => g.serverId === serverId).serverName} · ${names.join('、')}`))),
+        operation === 'remove' && h('p', { class: 'error' }, '容器内未挂载到主机的数据会丢失，且无法恢复。'));
+      if (!await confirmDialog(`${label}容器`, message, { danger: operation === 'remove', label })) return;
+    }
+    if (version !== requestVersion || !validTargets(targets)) throw new Error('当前结果已变化，请重新选择容器');
     showJob(await api('POST', '/api/containers/operate', { targets, operation }));
     await reload();
   }
@@ -1046,9 +1065,10 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
       ]),
       h('button', { class: 'btn', onclick: () => { close(); openContainerLogsModal(opsCtx(), group.serverId, group.serverName, container.name, 'container'); } }, '查看日志'),
       canWrite() && [
-        h('button', { class: 'btn', onclick: busy(async () => { close(); await operate(target, 'restart', container.name); }) }, '重启容器'),
+        container.state === 'running' && ['restart', 'pause'].map((op) =>
+          h('button', { class: 'btn', onclick: busy(async () => { close(); await operate(target, op); }) }, `${containerActions[op].label}容器`)),
         h('button', { class: 'btn', onclick: () => { close(); upgradeContainerDialog(group, container); } }, '升级镜像'),
-        h('button', { class: 'btn danger', onclick: busy(async () => { close(); await operate(target, 'remove', container.name); }) }, '删除容器'),
+        h('button', { class: 'btn danger', onclick: busy(async () => { close(); await operate(target, 'remove'); }) }, '删除容器'),
       ]));
   }
 
@@ -1059,14 +1079,14 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
 
   function containerRow(group, container) {
     const key = `${group.serverId}\n${container.name}`;
-    const target = { serverId: group.serverId, name: container.name };
+    const target = { serverId: group.serverId, name: container.name, state: container.state };
     visibleContainers.set(key, target);
     const box = h('input', { type: 'checkbox', 'aria-label': `选择 ${group.serverName} 的 ${container.name}`, onchange: () => {
       box.checked ? picked.set(key, target) : picked.delete(key);
       syncSelection();
     } });
     boxes.set(key, box);
-    const running = container.state === 'running';
+    const primary = ['start', 'stop', 'unpause'].find((op) => containerActions[op].states.includes(container.state));
     return h('tr', null,
       canWrite() && h('td', null, box),
       !server && h('td', { class: 'container-detail-column' }, h('a', { href: serverHref(group.serverId, 'containers') }, group.serverName)),
@@ -1079,7 +1099,7 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
       h('td', { class: 'container-detail-column' }, container.isFromApp ? h('span', { class: 'badge', title: container.appInstallName || container.appName }, '应用商店')
         : container.isFromCompose ? h('span', { class: 'badge' }, 'Compose') : h('span', { class: 'muted' }, '独立')),
       h('td', { class: 'actions' }, canWrite() && [
-        h('button', { class: 'btn link', onclick: busy(() => operate([{ serverId: group.serverId, names: [container.name] }], running ? 'stop' : 'start', container.name)) }, running ? '停止' : '启动'),
+        primary && h('button', { class: 'btn link', onclick: busy(() => operate([{ serverId: group.serverId, names: [container.name] }], primary)) }, containerActions[primary].label),
         !container.isFromApp && !container.isFromCompose && h('button', { class: 'btn link', onclick: busy(() =>
           openContainerSettings({ api, h, field, check, modal, toast, showJob, isActive: () => main.isConnected }, group, container, reload)) }, '编辑设置'),
       ],
@@ -1309,7 +1329,12 @@ function viewJobs(main) {
               type: 'button',
               class: 'btn small',
               onclick: busy(async () => {
-                if (!await confirmDialog('重试失败服务器', `确定重新对失败的 ${failedIds.length} 台服务器执行“${job.title}”吗？`, { label: '确认重试' })) return;
+                const versions = job.retry.payload?.expectedVersions;
+                const prompt = h('div', null,
+                  h('p', null, `确定重新对失败的 ${failedIds.length} 台服务器执行“${job.title}”吗？`),
+                  h('ul', { class: 'ops-import-list' }, job.items.filter((item) => item.status === 'failed').map((item) =>
+                    h('li', null, item.name, versions?.[item.serverId] && ` → ${versions[item.serverId]}`))));
+                if (!await confirmDialog('重试失败服务器', prompt, { label: '确认重试' })) return;
                 const nextJob = await api('POST', job.retry.endpoint, { ...(job.retry.payload || {}), serverIds: failedIds });
                 location.hash = `#/jobs?job=${encodeURIComponent(nextJob.id)}`;
               }),

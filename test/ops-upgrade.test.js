@@ -143,6 +143,53 @@ test('POST /api/upgrade/check 与 POST /api/upgrade/notes：保留字段、按�
   );
 });
 
+test('确认后升级目标变化时拒绝提交，重试沿用原计划，已到目标版本则跳过', async () => {
+  await withEnv([{ version: 'v2.0.5', newVersion: 'v2.0.7', upgradeDelayMs: 40 }], {},
+    async ({ panels, call, waitJob, addServer }) => {
+      const s = await addServer('升级节点', panels[0].url);
+      const state = panels[0].panel.state;
+      const plan = { serverIds: [s.id], expectedVersions: { [s.id]: 'v2.0.6' } };
+      const post = (body) => call('POST', '/api/upgrade', body);
+      assert.equal((await post({ ...plan, expectedVersions: {} })).status, 400);
+      assert.equal((await post({ ...plan, channel: 'invalid' })).status, 400);
+      const changed = await waitJob((await post(plan)).json.data.id);
+      assert.equal(changed.status, 'failed');
+      assert.match(changed.items[0].message, /目标已变化/);
+      assert.deepEqual(changed.retry.payload.expectedVersions, plan.expectedVersions);
+      const submissions = () => state.calls.filter((c) => c.key === 'POST /core/settings/upgrade');
+      assert.equal(submissions().length, 0);
+      state.newVersion = 'v2.0.6';
+      const retry = await post({ ...changed.retry.payload, serverIds: [s.id] });
+      assert.equal((await waitJob(retry.json.data.id)).status, 'success');
+      assert.equal(state.version, 'v2.0.6');
+      const repeat = await waitJob((await post(plan)).json.data.id);
+      assert.match(repeat.items[0].message, /已是目标版本/);
+      assert.equal(submissions().length, 1);
+    });
+});
+
+test('批量容器操作合并同机目标、去重并拒绝无效条目', async () => {
+  await withEnv([{}], {}, async ({ panels, call, addServer }) => {
+    const s = await addServer('容器节点', panels[0].url);
+    const state = panels[0].panel.state;
+    const target = (names) => ({ serverId: s.id, names });
+    for (const action of ['operate', 'upgrade']) {
+      const post = (targets) => call('POST', '/api/containers/' + action, { operation: 'pause', image: 'test:1', targets });
+      for (const invalid of [null, target([]), target('nginx'), target([' nginx']), target(['a'.repeat(256)])]) {
+        assert.equal((await post([target(['nginx']), invalid])).status, 400);
+      }
+      const result = await post([target(['nginx', 'nginx']), target(['redis'])]);
+      assert.equal(result.json.data.status, 'success');
+      const calls = state.calls.filter((c) => c.key === 'POST /containers/' + action);
+      assert.equal(calls.length, 1);
+      assert.deepEqual(calls[0].body.names, ['nginx', 'redis']);
+    }
+    const resumed = await call('POST', '/api/containers/operate', { targets: [target(['nginx'])], operation: 'unpause' });
+    assert.equal(resumed.json.data.title, '恢复容器');
+    assert.equal(state.containers[0].state, 'running');
+  });
+});
+
 test('增强版批量升级：跨次版本自动升级与自定义目标版本', async () => {
   await withEnv(
     [

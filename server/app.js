@@ -197,27 +197,31 @@ export function createApp(cfg, log = console.log) {
   const upgrading = new Set(); // 正在升级的服务器，防止对同一台重复提交
 
   async function upgradeWorker(target, report, opts = {}) {
-    const { channel = 'auto', targetVersion = '', guard } = typeof opts === 'string' ? { channel: opts } : opts;
+    const { guard } = opts;
     if (guard) guard();
     if (upgrading.has(target.serverId)) throw new Error('该服务器已有升级任务在进行');
     upgrading.add(target.serverId);
     try {
-      return await doUpgrade(target, report, { channel, targetVersion });
+      return await doUpgrade(target, report, opts);
     } finally {
       upgrading.delete(target.serverId);
     }
   }
 
-  async function doUpgrade(target, report, { channel = 'auto', targetVersion = '' } = {}) {
+  async function doUpgrade(target, report, { channel = 'auto', targetVersion = '', expectedVersion } = {}) {
     report('检查版本…');
     const server = mustServer(target.serverId);
     const s = store.resolve(server);
     const before = (await api.settings(s))?.systemVersion || '';
+    if (expectedVersion && ver(before) === ver(expectedVersion)) return `已是目标版本 ${before}`;
     let info = null;
     let version = targetVersion;
     if (!version) {
       info = await api.upgradeInfo(s);
       version = resolveUpgradeTarget(info, channel, '');
+    }
+    if (expectedVersion && ver(version) !== ver(expectedVersion)) {
+      throw new Error(`升级目标已变化（确认时 ${expectedVersion}，当前 ${version || '无可用版本'}），请重新检查更新`);
     }
     if (!version || ver(version) === ver(before)) {
       if (channel === 'new' && !targetVersion && !info?.newVersion && info?.latestVersion) {
@@ -469,7 +473,12 @@ export function createApp(cfg, log = console.log) {
   route('POST', '/api/upgrade', WRITE, (ctx) => {
     const b = ctx.body;
     const targetVersion = resolveUpgradeTarget({}, 'auto', b.targetVersion ?? '');
-    const channel = UPGRADE_CHANNELS.has(b.channel) ? b.channel : 'auto';
+    const channel = b.channel ?? 'auto';
+    if (!UPGRADE_CHANNELS.has(channel)) throw new HttpError(400, '升级通道无效');
+    const targets = targetsOf(b.serverIds);
+    // 仅保留本次提交的目标，重试时可能只包含原任务的部分服务器。
+    const expectedVersions = b.expectedVersions === undefined ? undefined : Object.fromEntries(
+      targets.map(({ serverId }) => [serverId, parseUpgradeVersion(b.expectedVersions?.[serverId])]));
     const rolling = !!b.rolling;
     const stopOnError = !!b.stopOnError;
     let failedServer = '';
@@ -488,12 +497,12 @@ export function createApp(cfg, log = console.log) {
         title: '升级 1Panel',
         detail,
         concurrency: rolling ? 1 : cfg.upgradeConcurrency,
-        retry: { endpoint: '/api/upgrade', payload: { channel, targetVersion, rolling, stopOnError } },
+        retry: { endpoint: '/api/upgrade', payload: { channel, targetVersion, rolling, stopOnError, expectedVersions } },
       },
-      targetsOf(b.serverIds),
+      targets,
       async (t, report) => {
         try {
-          return await upgradeWorker(t, report, { channel, targetVersion, guard });
+          return await upgradeWorker(t, report, { channel, targetVersion, guard, expectedVersion: expectedVersions?.[t.serverId] });
         } catch (e) {
           if (stopOnError && !failedServer) failedServer = t.name;
           throw e;
@@ -583,24 +592,30 @@ export function createApp(cfg, log = console.log) {
       api.searchContainers(s, { name: str(query.get('name'), 100), state }, { timeout: cfg.requestTimeoutMs }));
   });
 
-  route('POST', '/api/containers/operate', WRITE, (ctx) => {
-    const { operation, targets } = ctx.body;
-    if (!CONTAINER_OPS.includes(operation)) throw new HttpError(400, '不支持的操作');
+  function groupContainerTargets(targets) {
     if (!Array.isArray(targets) || !targets.length) throw new HttpError(400, '请选择容器');
     const byServer = new Map();
     for (const t of targets) {
-      const names = (Array.isArray(t.names) ? t.names : []).map((n) => str(n, 200)).filter(Boolean);
-      if (!names.length) continue;
-      byServer.set(t.serverId, [...(byServer.get(t.serverId) || []), ...names]);
+      if (!Array.isArray(t?.names) || !t.names.length) throw new HttpError(400, '请选择容器');
+      if (!byServer.has(t.serverId)) byServer.set(t.serverId, new Set());
+      for (const name of t.names) byServer.get(t.serverId).add(editContainerName(name));
     }
+    return new Map([...byServer].map(([id, names]) => [id, [...names]]));
+  }
+
+  route('POST', '/api/containers/operate', WRITE, (ctx) => {
+    const { operation, targets } = ctx.body;
+    if (!CONTAINER_OPS.includes(operation)) throw new HttpError(400, '不支持的操作');
+    const byServer = groupContainerTargets(targets);
+    const label = { start: '启动', stop: '停止', restart: '重启', kill: '强制停止', pause: '暂停', unpause: '恢复', remove: '删除' }[operation];
     const job = startJob(
       ctx,
-      { type: 'container', title: `容器 ${operation}`, concurrency: cfg.concurrency },
+      { type: 'container', title: `${label}容器`, concurrency: cfg.concurrency },
       targetsOf([...byServer.keys()]),
       async (t) => {
         const names = byServer.get(t.serverId);
         await api.operateContainers(panelOf(t.serverId), names, operation);
-        return `${operation}：${names.join('、')}`;
+        return `${label}：${names.join('、')}`;
       },
     );
     return settled(job);
@@ -610,8 +625,7 @@ export function createApp(cfg, log = console.log) {
     const { targets, forcePull } = ctx.body;
     const image = str(ctx.body.image, 300);
     if (!image || /\s/.test(image)) throw new HttpError(400, '镜像名称无效');
-    if (!Array.isArray(targets) || !targets.length) throw new HttpError(400, '请选择容器');
-    const byServer = new Map(targets.map((t) => [t.serverId, (t.names || []).map((n) => str(n, 200)).filter(Boolean)]));
+    const byServer = groupContainerTargets(targets);
     const job = startJob(
       ctx,
       { type: 'container', title: `容器升级镜像 ${image}`, concurrency: cfg.concurrency },
