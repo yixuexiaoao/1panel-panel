@@ -628,9 +628,12 @@ function viewServers(main) {
       value.classList.toggle('bad', filter === 'offline' && count > 0);
       value.classList.toggle('warn', filter === 'upgrade' && count > 0);
     }
-    clearFilters.hidden = !state.filter.q && !state.filter.group && !state.filter.status;
-
     const groups = [...new Set(all.map((s) => s.group || '未分组'))].sort();
+    if (state.filter.group && !groups.includes(state.filter.group)) {
+      state.filter.group = '';
+      toast('原分组已不存在，已切换到全部分组');
+    }
+    clearFilters.hidden = !state.filter.q && !state.filter.group && !state.filter.status;
     fill(groupSel, h('option', { value: '' }, '全部分组'), groups.map((g) => h('option', { value: g, selected: g === state.filter.group }, g)));
     const list = visible();
     const visibleIds = new Set(list.map((server) => server.id));
@@ -1222,34 +1225,57 @@ function viewContainers(main, { server, tab: initialTab = 'containers' } = {}) {
 // ---------- 任务 ----------
 function viewJobs(main) {
   const query = new URLSearchParams(location.hash.split('?')[1] || '');
-  const focusedId = query.get('job');
+  let focusedId = query.get('job');
+  if (focusedId) state.jobFilter = 'all';
   const listEl = h('div', { class: 'job-list' });
   const feedback = h('span', { class: 'muted', role: 'status' });
   const statusSelect = h('select', {
     'aria-label': '筛选任务状态',
-    onchange: () => { state.jobFilter = statusSelect.value; draw(); },
+    onchange: applyFilters,
   }, [['all', '全部状态'], ['running', '执行中'], ['failed', '失败'], ['success', '成功']]
     .map(([value, label]) => h('option', { value, selected: state.jobFilter === value }, label)));
+  const search = h('input', { type: 'search', placeholder: '搜索任务 / 服务器 / 用户 / 信息', 'aria-label': '搜索任务', oninput: applyFilters });
+  const clear = h('button', { class: 'btn link', hidden: true, onclick: () => {
+    search.value = '';
+    statusSelect.value = 'all';
+    applyFilters();
+    search.focus();
+  } }, '清除筛选');
   let jobs = [];
   let loading = false;
   let focused = false;
   const cards = new Map();
   const outputExpanded = new Set();
   main.append(
-    pageHeading('任务', '任务记录会在程序重启后清空。'),
-    h('div', { class: 'toolbar' }, statusSelect, feedback, h('span', { class: 'spacer' }),
+    pageHeading('任务', '显示执行中的任务和最近完成的 50 项任务，重启后清空。'),
+    h('div', { class: 'toolbar server-filters' }, search, statusSelect, clear, feedback, h('span', { class: 'spacer' }),
       h('button', { class: 'btn', onclick: busy(load) }, '刷新任务')),
     listEl);
 
+  function applyFilters() {
+    if (focusedId) {
+      cards.get(focusedId)?.details.classList.remove('job-focused');
+      focusedId = null;
+      history.replaceState(null, '', '#/jobs');
+    }
+    state.jobFilter = statusSelect.value;
+    draw();
+  }
+
   function draw() {
     if (!main.isConnected) return;
-    const filtered = jobs.filter((job) => state.jobFilter === 'all' || job.status === state.jobFilter || job.id === focusedId);
-    feedback.textContent = `共 ${jobs.length} 项 · ${jobs.filter((job) => job.status === 'running').length} 项执行中`;
+    const q = search.value.trim().toLowerCase();
+    const matches = (value) => String(value ?? '').toLowerCase().includes(q);
+    const filtered = jobs.filter((job) =>
+      (state.jobFilter === 'all' || job.status === state.jobFilter) &&
+      (!q || matches(job.title) || matches(job.user) || job.items.some((item) => matches(item.name) || matches(item.message))));
+    clear.hidden = !search.value && state.jobFilter === 'all';
+    feedback.textContent = `显示 ${filtered.length} / ${jobs.length} 项 · 其中 ${filtered.filter((job) => job.status === 'running').length} 项执行中`;
+    if (focusedId && !jobs.some((job) => job.id === focusedId)) feedback.textContent += ' · 指定任务已清除或不存在';
     if (!filtered.length) {
-      fill(listEl, h('div', { class: 'card empty' }, jobs.length ? '没有符合当前状态的任务' : '暂无任务'));
+      fill(listEl, h('div', { class: 'card empty' }, jobs.length ? '没有符合筛选条件的任务' : '暂无任务'));
       return;
     }
-    if (focusedId && !jobs.some((job) => job.id === focusedId)) feedback.textContent += ' · 指定任务已清除或不存在';
     for (const job of filtered) {
       let card = cards.get(job.id);
       if (!card) {
@@ -1290,8 +1316,8 @@ function viewJobs(main) {
             }, `重试失败服务器（${failedIds.length} 台）`),
             h('a', { href: `#/jobs?job=${encodeURIComponent(job.id)}` }, '定位此任务')),
           jobTable(job));
-        for (const [index, output] of [...card.content.querySelectorAll('.job-output')].entries()) {
-          const key = `${job.id}:${index}`;
+        for (const output of card.content.querySelectorAll('.job-output')) {
+          const key = `${job.id}:${output.closest('tr').sectionRowIndex}`;
           output.open = outputExpanded.has(key);
           output.addEventListener('toggle', () => { output.open ? outputExpanded.add(key) : outputExpanded.delete(key); });
         }
@@ -1311,6 +1337,11 @@ function viewJobs(main) {
     loading = true;
     try {
       jobs = await api('GET', '/api/jobs');
+      if (!main.isConnected) return;
+      const ids = new Set(jobs.map((job) => job.id));
+      for (const id of cards.keys()) if (!ids.has(id)) cards.delete(id);
+      for (const id of state.jobExpanded) if (!ids.has(id)) state.jobExpanded.delete(id);
+      for (const key of outputExpanded) if (!ids.has(key.split(':')[0])) outputExpanded.delete(key);
       draw();
     } catch (error) {
       if (main.isConnected) feedback.textContent = error.message;

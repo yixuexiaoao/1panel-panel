@@ -6,6 +6,7 @@ const KEEP = 50;
 /** 批量任务：逐台执行、互不影响、可查询进度。任务只保存在内存中，重启后清空。 */
 export function createJobs() {
   const jobs = [];
+  const completed = [];
 
   /**
    * @param {{type:string,title:string,user:string,concurrency:number}} meta
@@ -25,7 +26,6 @@ export function createJobs() {
       items: targets.map((t) => ({ serverId: t.serverId, name: t.name, status: 'pending', message: '' })),
     };
     jobs.unshift(job);
-    if (jobs.length > KEEP) jobs.length = KEEP;
 
     job.promise = mapLimit(targets, meta.concurrency || 3, async (target, i) => {
       const item = job.items[i];
@@ -47,6 +47,9 @@ export function createJobs() {
     }).then(() => {
       job.status = job.items.every((it) => it.status === 'success') ? 'success' : 'failed';
       job.finishedAt = new Date().toISOString();
+      // 按完成顺序淘汰，长任务刚结束时也能查到结果。
+      completed.push(job);
+      if (completed.length > KEEP) jobs.splice(jobs.indexOf(completed.shift()), 1);
       return job;
     });
     return job;
