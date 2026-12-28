@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1021,16 +1022,40 @@ export function createApp(cfg, log = console.log) {
     });
   });
 
+  const saving = new Set();
+  const revisionOf = (content) => createHash('sha256').update(content).digest('hex');
+
   route('GET', '/api/servers/:id/files/content', READ, async ({ params, query }) => {
     const p = absPath(query.get('path'));
     const info = await api.fileContent(panelOf(params.id), p, q);
-    return { path: p, content: info?.content ?? '', size: info?.size ?? 0 };
+    const content = info?.content ?? '';
+    return { path: p, content, size: info?.size ?? 0, revision: revisionOf(content) };
   });
 
   route('POST', '/api/servers/:id/files/save', WRITE, (ctx) => {
-    const p = absPath(ctx.body.path);
+    const p = filePath(ctx.body.path);
     if (typeof ctx.body.content !== 'string') throw new HttpError(400, '缺少文件内容');
-    return auditDo(ctx, '保存文件', p, (s) => api.saveFile(s, p, ctx.body.content));
+    const { revision } = ctx.body;
+    if (revision !== undefined && (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision))) {
+      throw new HttpError(400, '文件版本标识无效');
+    }
+    const key = `${ctx.params.id}\0${p}`;
+    return auditDo(ctx, '保存文件', p, async (s) => {
+      if (saving.has(key)) throw new HttpError(409, '文件正在保存，请稍后重试');
+      saving.add(key);
+      try {
+        await verifyFilePath(s, p, false);
+        if (revision !== undefined) {
+          const current = await api.fileContent(s, p, q);
+          if (typeof current?.content !== 'string' || revisionOf(current.content) !== revision) {
+            throw new HttpError(409, '远端文件已变化，未覆盖。请先复制当前修改，再重新打开文件核对。');
+          }
+        }
+        await api.saveFile(s, p, ctx.body.content);
+      } finally {
+        saving.delete(key);
+      }
+    });
   });
 
   route('POST', '/api/servers/:id/files/create', WRITE, (ctx) => {
@@ -1065,13 +1090,19 @@ export function createApp(cfg, log = console.log) {
       id: j.id, name: j.name, type: j.type, spec: j.spec, status: j.status,
       lastRecordStatus: j.lastRecordStatus || '', lastRecordTime: j.lastRecordTime || '',
       script: j.type === 'shell' ? String(j.script || '').slice(0, 4000) : '',
+      scriptTruncated: j.type === 'shell' && String(j.script || '').length > 4000,
       temp: String(j.name || '').startsWith(TEMP_PREFIX),
     }));
   });
 
-  route('GET', '/api/servers/:id/cronjobs/:cid/records', READ, async ({ params }) => {
-    const r = await api.searchRecords(panelOf(params.id), posInt(params.cid), { pageSize: 20 }, q);
-    return (r?.items || []).map((x) => ({ id: x.id, startTime: x.startTime, status: x.status, message: x.message || '', interval: x.interval || 0 }));
+  route('GET', '/api/servers/:id/cronjobs/:cid/records', READ, async ({ params, query }) => {
+    const page = Number(query.get('page') ?? 1);
+    const pageSize = 20;
+    if (!Number.isInteger(page) || page < 1 || !Number.isSafeInteger(page * pageSize)) throw new HttpError(400, '页码无效');
+    const r = await api.searchRecords(panelOf(params.id), posInt(params.cid), { page, pageSize }, q);
+    const items = (r?.items || []).map((x) => ({ id: x.id, startTime: x.startTime, status: x.status, message: x.message || '', interval: x.interval || 0 }));
+    if (!query.has('page')) return items;
+    return { items, page, hasNext: r?.total != null ? page * pageSize < r.total : items.length === pageSize };
   });
 
   route('GET', '/api/servers/:id/records/:rid/log', READ, async ({ params }) =>
@@ -1081,12 +1112,15 @@ export function createApp(cfg, log = console.log) {
     auditDo(ctx, '手动执行定时任务', `#${ctx.params.cid}`, (s) => api.handleCronjob(s, posInt(ctx.params.cid))));
 
   route('POST', '/api/servers/:id/cronjobs/:cid/status', WRITE, (ctx) => {
+    if (typeof ctx.body.enable !== 'boolean') throw new HttpError(400, '请明确指定启用或停用');
     const status = ctx.body.enable ? 'Enable' : 'Disable';
     return auditDo(ctx, ctx.body.enable ? '启用定时任务' : '停用定时任务', `#${ctx.params.cid}`, (s) => api.cronjobStatus(s, posInt(ctx.params.cid), status));
   });
 
-  route('POST', '/api/servers/:id/cronjobs/:cid/delete', WRITE, (ctx) =>
-    auditDo(ctx, '删除定时任务', `#${ctx.params.cid}`, (s) => api.deleteCronjobs(s, [posInt(ctx.params.cid)], !!ctx.body.cleanData)));
+  route('POST', '/api/servers/:id/cronjobs/:cid/delete', WRITE, (ctx) => {
+    if (ctx.body.cleanData !== undefined && typeof ctx.body.cleanData !== 'boolean') throw new HttpError(400, '清理数据选项无效');
+    return auditDo(ctx, '删除定时任务', `#${ctx.params.cid}`, (s) => api.deleteCronjobs(s, [posInt(ctx.params.cid)], ctx.body.cleanData ?? false));
+  });
 
   // ---- SSL 证书 ----
   route('GET', '/api/ssl', READ, async ({ query }) => {

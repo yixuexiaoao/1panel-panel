@@ -87,15 +87,18 @@ function busy(fn) {
   };
 }
 
-function modal(title, body, buttons = [], { wide = false } = {}) {
+function modal(title, body, buttons = [], { wide = false, beforeCancel } = {}) {
   const previousFocus = document.activeElement;
   const close = () => {
     const restore = overlay.contains(document.activeElement);
     overlay.remove();
     if (restore && previousFocus?.isConnected) previousFocus.focus();
   };
+  const cancel = async () => {
+    if (!beforeCancel || await beforeCancel()) close();
+  };
   const overlay = h('div', { class: 'overlay', onkeydown: (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    if (e.key === 'Escape') { e.preventDefault(); if (!e.repeat) void cancel(); }
     if (e.key !== 'Tab') return;
     const controls = [...overlay.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]')]
       .filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
@@ -109,7 +112,7 @@ function modal(title, body, buttons = [], { wide = false } = {}) {
       h('header', null, title),
       h('div', { class: 'body' }, body),
       h('footer', null,
-        h('button', { class: 'btn', onclick: close }, buttons.length ? '取消' : '关闭'),
+        h('button', { class: 'btn', onclick: cancel }, buttons.length ? '取消' : '关闭'),
         buttons.map((b) => {
           const btn = h('button', {
             class: `btn ${b.danger ? 'danger' : 'primary'}`,

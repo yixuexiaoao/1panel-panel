@@ -1,7 +1,7 @@
 services:
   1panel-fleet:
     build: .
-    image: 1panel-fleet:0.7.0
+    image: 1panel-fleet:0.8.0
     container_name: 1panel-fleet
     restart: unless-stopped
     ports:

@@ -464,11 +464,20 @@ export function createMockPanel({
           if (!job || (job.name.startsWith('fleet-cmd-') && job.status !== 'Disable')) return fail(res, 400, '临时任务须先停用');
           job.runs = (job.runs ?? 0) + 1;
           job.statusIndex = 0;
+          if (job.records) {
+            job.lastRecordTime = new Date().toISOString();
+            job.lastRecordStatus = 'Success';
+            job.records.unshift({ id: 1000 + job.runs, startTime: job.lastRecordTime, status: 'Success' });
+          }
           if (state.command.dropHandleResponse) return res.destroy();
           return ok(res);
         }
         case 'POST /cronjobs/search/records': {
           const job = state.cronjobs.find((item) => item.id === body.cronjobID);
+          if (job?.records) {
+            const start = (body.page - 1) * body.pageSize;
+            return ok(res, { total: job.records.length, items: job.records.slice(start, start + body.pageSize) });
+          }
           if (!job?.runs) return ok(res, { items: [] });
           if (state.command.dropRecordResponseAt === job.statusIndex) {
             delete state.command.dropRecordResponseAt;

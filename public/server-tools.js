@@ -70,9 +70,9 @@ export function renderServerFiles(main, ctx) {
   const operationNotice = h('div', { class: 'file-operation-notice file-operation-list', role: 'status' });
   const createButton = h('button', { class: 'btn', type: 'button', disabled: true, onclick: createEntry }, '新建…');
   const backButton = h('button', { class: 'btn small', type: 'button', title: '后退', 'aria-label': '后退', disabled: true,
-    onclick: () => navigate(visited[visitedIndex - 1], visitedIndex - 1).catch((error) => toast(error.message, true)) }, '←');
+    onclick: () => navigate(visited[visitedIndex - 1].directory, visitedIndex - 1).catch((error) => toast(error.message, true)) }, '←');
   const forwardButton = h('button', { class: 'btn small', type: 'button', title: '前进', 'aria-label': '前进', disabled: true,
-    onclick: () => navigate(visited[visitedIndex + 1], visitedIndex + 1).catch((error) => toast(error.message, true)) }, '→');
+    onclick: () => navigate(visited[visitedIndex + 1].directory, visitedIndex + 1).catch((error) => toast(error.message, true)) }, '→');
   const parentButton = h('button', { class: 'btn small', type: 'button', title: '上一级', 'aria-label': '上一级',
     onclick: () => navigate(parentPath(directory)).catch((error) => toast(error.message, true)) }, '↑');
   const editPathButton = h('button', { class: 'btn small', type: 'button', onclick: () => showPathInput(true) }, '输入路径');
@@ -312,24 +312,44 @@ export function renderServerFiles(main, ctx) {
     const damagedText = content.includes('\uFFFD') || /[\uD800-\uDFFF]/u.test(content);
     const editable = canWrite() && !item.isSymlink && !damagedText;
     const crlf = content.includes('\r\n') && !/(^|[^\r])\n/u.test(content);
+    let saveButton;
+    let saving = false;
+    const feedback = h('div', { class: 'muted', role: 'status' });
     const editor = h('textarea', { class: 'server-text-preview mono', value: content, rows: 20,
+      oninput: () => { feedback.textContent = editor.value === initialText ? '' : '有未保存的修改'; },
+      onkeydown: (event) => {
+        if (editable && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          if (!event.repeat && editor.value !== initialText) saveButton.click();
+        }
+      },
       spellcheck: false, readOnly: !editable, 'aria-label': '文件内容' });
     const initialText = editor.value;
     modal(item.path, h('div', null,
-      h('div', { class: 'muted' }, `${fmtBytes(result.size)} · 文本内容`),
+      h('div', { class: 'muted' }, `${fmtBytes(result.size)} · 文本内容${editable ? ' · Ctrl / ⌘ + S 保存' : ''}`),
       item.isSymlink && h('p', { class: 'muted' }, '符号链接仅供查看，请打开目标文件后编辑'),
-      damagedText && h('p', { class: 'error' }, '内容含无效或无法确认的 UTF-8 字符，已设为只读'), editor),
-    editable ? [{ label: '保存文件', onClick: async () => {
+      damagedText && h('p', { class: 'error' }, '内容含无效或无法确认的 UTF-8 字符，已设为只读'), editor, feedback),
+    editable ? [{ label: '保存文件', init: (button) => { saveButton = button; }, onClick: async () => {
       if (editor.value === initialText) return;
       const updated = crlf ? editor.value.replace(/\r?\n/g, '\r\n') : editor.value;
-      const body = { path: item.path, content: updated };
+      const body = { path: item.path, content: updated, revision: result.revision };
       if (new TextEncoder().encode(JSON.stringify(body)).byteLength > 1024 * 1024) {
         throw new Error('文本内容超过保存上限（含路径的请求体最多 1 MiB），请在原面板保存此文件');
       }
-      await api('POST', `${prefix}/save`, body);
-      toast('文件已保存');
-      await reload();
-    } }] : [], { wide: true });
+      saving = editor.readOnly = true;
+      feedback.textContent = '正在核对并保存…';
+      try {
+        await api('POST', `${prefix}/save`, body);
+        if (!disposed) { toast('文件已保存'); await reload(); }
+      } catch (error) {
+        saving = editor.readOnly = false;
+        fill(feedback, h('span', { class: 'error' }, error.message));
+        return false;
+      }
+    } }] : [], { wide: true, beforeCancel: () => {
+      if (saving) return false;
+      return editor.value === initialText || confirmDialog('放弃修改', `“${item.name}”尚未保存，确定放弃修改？`, { label: '放弃修改', danger: true });
+    } });
   }
 
   function createEntry() {
@@ -538,9 +558,10 @@ export function renderServerFiles(main, ctx) {
   async function reload({ destination = directory, historyPosition = null } = {}) {
     const token = ++request;
     const changedDirectory = destination !== directory;
-    const searchText = changedDirectory ? '' : searchInput.value.trim();
-    const includeHidden = showHidden.checked;
-    const requestedPage = changedDirectory ? 1 : page;
+    const previous = historyPosition === null ? null : visited[historyPosition];
+    const searchText = previous?.searchText ?? (changedDirectory ? '' : searchInput.value.trim());
+    const includeHidden = previous?.includeHidden ?? showHidden.checked;
+    const requestedPage = previous?.page ?? (changedDirectory ? 1 : page);
     directoryLoading = true;
     directoryReady = false;
     syncNavigation();
@@ -553,23 +574,30 @@ export function renderServerFiles(main, ctx) {
     status.textContent = '正在读取目录…';
     try {
       const params = new URLSearchParams({ path: destination, page: requestedPage, q: searchText, showHidden: includeHidden });
-      const data = await api('GET', `${prefix}?${params}`);
+      let data = await api('GET', `${prefix}?${params}`);
       if (disposed || token !== request) return false;
-      directory = data.path || destination;
-      if (historyPosition !== null) {
-        visitedIndex = historyPosition;
-        visited[visitedIndex] = directory;
-      } else if (visited[visitedIndex] !== directory) {
-        visited.splice(visitedIndex + 1, visited.length, directory);
-        if (visited.length > 40) visited.shift();
-        visitedIndex = visited.length - 1;
+      // 删除或移动末页最后一项后，回到仍有内容的最后一页。
+      const lastPage = Math.max(1, Math.ceil(data.total / data.pageSize));
+      if (requestedPage > lastPage && !data.items?.length) {
+        params.set('page', lastPage);
+        data = await api('GET', `${prefix}?${params}`);
+        if (disposed || token !== request) return false;
       }
-      if (changedDirectory) {
-        searchInput.value = '';
-        clearSearchButton.hidden = true;
+      directory = data.path || destination;
+      page = data.page || requestedPage;
+      if (previous) visitedIndex = historyPosition;
+      else if (visited[visitedIndex]?.directory !== directory) {
+        visited.splice(visitedIndex + 1);
+        if (visited.length >= 40) visited.shift();
+        visitedIndex = visited.length;
+      }
+      visited[visitedIndex] = { directory, page, searchText, includeHidden };
+      if (changedDirectory || previous) {
+        searchInput.value = searchText;
+        clearSearchButton.hidden = !searchText;
+        showHidden.checked = includeHidden;
       }
       uploadMaxBytes = data.uploadMaxBytes || uploadMaxBytes;
-      page = data.page || requestedPage;
       if (location.hash.split('?')[0] === route) {
         const query = new URLSearchParams({ path: directory });
         if (searchText) query.set('q', searchText);
@@ -593,7 +621,7 @@ export function renderServerFiles(main, ctx) {
           canWrite() && h('div', { class: 'muted' }, '可将文件拖到此处上传')));
       const pageSize = data.pageSize || 100;
       fill(pages, h('button', { class: 'btn small', disabled: page <= 1, onclick: busy(async () => { page--; await reload(); }) }, '上一页'),
-        h('span', { class: 'muted' }, `第 ${page} 页`),
+        h('span', { class: 'muted' }, `第 ${page} / ${Math.max(1, Math.ceil(data.total / pageSize))} 页`),
         h('button', { class: 'btn small', disabled: page * pageSize >= data.total, onclick: busy(async () => { page++; await reload(); }) }, '下一页'));
       return true;
     } catch (error) {
@@ -656,31 +684,46 @@ export function renderServerCronjobs(main, ctx) {
   const statusLabels = { Enable: '已启用', Disable: '已停用', Waiting: '等待中', Running: '运行中', Success: '成功', Failed: '失败', Canceled: '已取消' };
   const statusName = (value) => statusLabels[value] || value || '-';
 
-  async function records(job) {
-    const body = h('div', { class: 'muted' }, '正在读取执行记录…');
-    modal(`${job.name} · 执行记录`, body, [], { wide: true });
-    try {
-      const items = await api('GET', `${prefix}/cronjobs/${job.id}/records`);
-      if (disposed || !body.isConnected) return;
-      fill(body, items.length ? h('table', null,
-        h('thead', null, h('tr', null, ['开始时间', '状态', '信息', '日志'].map((title) => h('th', null, title)))),
-        h('tbody', null, items.map((record) => h('tr', null,
-          h('td', null, fmtTime(record.startTime)), h('td', null, statusName(record.status)),
-          h('td', null, record.message || '-'),
-          h('td', null, h('button', { class: 'btn small', onclick: busy(async () => {
-            const log = await api('GET', `${prefix}/records/${record.id}/log`);
-            if (disposed || !body.isConnected) return;
-            modal('执行日志', h('pre', { class: 'server-text-preview mono' }, log || '暂无日志'), [], { wide: true });
-          }) }, '查看日志')))))) : h('div', { class: 'empty' }, '最近 30 天暂无执行记录'));
-    } catch (error) {
-      if (!disposed && body.isConnected) fill(body, h('div', { class: 'error', role: 'alert' }, error.message));
+  function records(job) {
+    const body = h('div');
+    const controls = h('div', { class: 'toolbar' });
+    modal(`${job.name} · 执行记录`, h('div', null, controls, body), [], { wide: true });
+    async function loadPage(page) {
+      fill(controls, h('span', { role: 'status' }, '正在读取执行记录…'));
+      fill(body);
+      try {
+        const { items, hasNext } = await api('GET', `${prefix}/cronjobs/${job.id}/records?page=${page}`);
+        if (disposed || !body.isConnected) return;
+        fill(controls, h('span', { class: 'muted' }, `最近 30 天 · 第 ${page} 页`),
+          h('button', { class: 'btn small', disabled: page === 1, onclick: () => loadPage(page - 1) }, '上一页'),
+          h('button', { class: 'btn small', disabled: !hasNext, onclick: () => loadPage(page + 1) }, '下一页'),
+          h('button', { class: 'btn small', onclick: () => loadPage(1) }, '刷新最新记录'));
+        fill(body, items.length ? h('table', null,
+          h('thead', null, h('tr', null, ['开始时间', '状态', '信息', '日志'].map((title) => h('th', null, title)))),
+          h('tbody', null, items.map((record) => h('tr', null,
+            h('td', null, fmtTime(record.startTime)), h('td', null, statusName(record.status)),
+            h('td', { class: 'wrap' }, record.message || '-'),
+            h('td', null, h('button', { class: 'btn small', onclick: busy(async (event) => {
+              const button = event.currentTarget;
+              const log = await api('GET', `${prefix}/records/${record.id}/log`);
+              if (disposed || !button.isConnected) return;
+              modal(`${job.name} · 执行日志 #${record.id}`, h('pre', { class: 'server-text-preview mono' }, log || '暂无日志'), [], { wide: true });
+            }) }, '查看日志')))))) : h('div', { class: 'empty' }, page === 1 ? '最近 30 天暂无执行记录' : '本页暂无执行记录'));
+      } catch (error) {
+        if (disposed || !body.isConnected) return;
+        fill(controls, h('button', { class: 'btn small', onclick: () => loadPage(page) }, '重试'));
+        fill(body, h('div', { class: 'error', role: 'alert' }, error.message));
+      }
     }
+    void loadPage(1);
   }
 
   async function run(job) {
     if (!await confirmDialog('执行定时任务', `立即在 ${server.name} 执行“${job.name}”？`, { label: '执行' })) return;
     await api('POST', `${prefix}/cronjobs/${job.id}/run`);
-    toast('已提交执行，可在执行记录中查看结果');
+    if (disposed) return;
+    toast('已提交执行，若记录尚未出现请刷新');
+    records(job);
     await reload();
   }
 
@@ -692,34 +735,61 @@ export function renderServerCronjobs(main, ctx) {
     await reload();
   }
 
+  let jobs = null;
+  const search = h('input', { type: 'search', placeholder: '搜索名称 / 类型 / 调度', 'aria-label': '搜索定时任务', oninput: draw });
+  const filter = h('select', { 'aria-label': '定时任务状态', onchange: draw },
+    [['', '全部状态'], ['Enable', '已启用'], ['Disable', '已停用'], ['Failed', '最近执行失败']]
+      .map(([value, label]) => h('option', { value }, label)));
+  const clear = h('button', { class: 'btn link', hidden: true, onclick: () => {
+    search.value = filter.value = '';
+    draw();
+    search.focus();
+  } }, '清除筛选');
+
+  function draw() {
+    clear.hidden = !search.value && !filter.value;
+    if (!jobs) return;
+    const q = search.value.trim().toLowerCase();
+    const items = jobs.filter((job) =>
+      (!filter.value || (filter.value === 'Failed' ? job.lastRecordStatus : job.status) === filter.value) &&
+      (!q || [job.name, job.type, job.spec].some((v) => String(v || '').toLowerCase().includes(q))));
+    status.textContent = `显示 ${items.length} / ${jobs.length} 项 · 最近执行失败 ${jobs.filter((job) => job.lastRecordStatus === 'Failed').length} 项`;
+    fill(list, items.length ? h('table', null,
+      h('thead', null, h('tr', null, ['任务', '类型', '调度', '状态', '最近执行', '操作'].map((title) => h('th', null, title)))),
+      h('tbody', null, items.map((job) => h('tr', null,
+        h('td', null, job.name, job.temp && h('span', { class: 'badge' }, 'Fleet 临时任务')),
+        h('td', null, job.type || '-'), h('td', { class: 'mono' }, job.spec || '-'),
+        h('td', null, statusName(job.status)),
+        h('td', null, h('span', { class: job.lastRecordStatus === 'Failed' ? 'badge bad' : '' }, statusName(job.lastRecordStatus)),
+          h('div', { class: 'muted small' }, job.lastRecordTime || '-')),
+        h('td', null, h('div', { class: 'actions' },
+          h('button', { class: 'btn small', onclick: busy(() => records(job)) }, '执行记录'),
+          job.script && h('button', { class: 'btn small', onclick: () => modal(`${job.name} · 任务脚本${job.scriptTruncated ? '（仅显示前 4000 个字符）' : ''}`,
+            h('pre', { class: 'server-text-preview mono' }, job.script), [], { wide: true }) }, '查看脚本'),
+          canWrite() && !job.temp && [
+            h('button', { class: 'btn small', onclick: busy(() => run(job)) }, '执行'),
+            h('button', { class: 'btn small', onclick: busy(async () => {
+              const enable = job.status !== 'Enable';
+              const action = enable ? '启用' : '停用';
+              if (!await confirmDialog(`${action}定时任务`, `确定在 ${server.name} ${action}“${job.name}”吗？`, { label: action })) return;
+              await api('POST', `${prefix}/cronjobs/${job.id}/status`, { enable });
+              toast(enable ? '任务已启用' : '任务已停用');
+              await reload();
+            }) }, job.status === 'Enable' ? '停用' : '启用'),
+            h('button', { class: 'btn small danger', onclick: busy(() => remove(job)) }, '删除'),
+          ])))))) : h('div', { class: 'empty' }, jobs.length ? '没有符合筛选条件的任务' : '此服务器暂无定时任务'));
+  }
+
   async function reload() {
     const token = ++request;
+    jobs = null;
+    fill(list);
     status.textContent = '正在读取定时任务…';
     try {
-      const items = await api('GET', `${prefix}/cronjobs`);
+      const result = await api('GET', `${prefix}/cronjobs`);
       if (disposed || token !== request) return;
-      status.textContent = `共 ${items.length} 项任务`;
-      fill(list, items.length ? h('table', null,
-        h('thead', null, h('tr', null, ['任务', '类型', '调度', '状态', '最近执行', '操作'].map((title) => h('th', null, title)))),
-        h('tbody', null, items.map((job) => h('tr', null,
-          h('td', null, job.name, job.temp && h('span', { class: 'badge' }, 'Fleet 临时任务')),
-          h('td', null, job.type || '-'), h('td', { class: 'mono' }, job.spec || '-'),
-          h('td', null, statusName(job.status)),
-          h('td', null, statusName(job.lastRecordStatus), h('div', { class: 'muted small' }, job.lastRecordTime || '-')),
-          h('td', null, h('div', { class: 'actions' },
-            h('button', { class: 'btn small', onclick: busy(() => records(job)) }, '执行记录'),
-            job.script && h('button', { class: 'btn small', onclick: () => modal('任务脚本',
-              h('pre', { class: 'server-text-preview mono' }, job.script), [], { wide: true }) }, '查看脚本'),
-            canWrite() && !job.temp && [
-              h('button', { class: 'btn small', onclick: busy(() => run(job)) }, '执行'),
-              h('button', { class: 'btn small', onclick: busy(async () => {
-                const enable = job.status !== 'Enable';
-                await api('POST', `${prefix}/cronjobs/${job.id}/status`, { enable });
-                toast(enable ? '任务已启用' : '任务已停用');
-                await reload();
-              }) }, job.status === 'Enable' ? '停用' : '启用'),
-              h('button', { class: 'btn small danger', onclick: busy(() => remove(job)) }, '删除'),
-            ])))))) : h('div', { class: 'empty' }, '此服务器暂无定时任务'));
+      jobs = result;
+      draw();
     } catch (error) {
       if (disposed || token !== request) return;
       status.textContent = '定时任务读取失败';
@@ -727,8 +797,9 @@ export function renderServerCronjobs(main, ctx) {
     }
   }
 
-  fill(main, h('div', { class: 'toolbar' },
-    h('button', { class: 'btn', onclick: busy(reload) }, '刷新任务'), status), list);
+  fill(main, h('div', { class: 'toolbar server-filters' },
+    search, filter, clear, status, h('span', { class: 'spacer' }),
+    h('button', { class: 'btn', onclick: busy(reload) }, '刷新任务')), list);
   void reload();
   return () => { disposed = true; request++; };
 }

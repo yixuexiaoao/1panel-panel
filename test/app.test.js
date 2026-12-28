@@ -393,7 +393,9 @@ test('模拟面板联调：文件创建、保存、读取、重命名、列出�
   assert.equal((await call('POST', `${files}/save`, { path: original, content })).status, 200);
   assert.equal((await call('POST', `${files}/rename`, { oldName: original, newName: renamed })).status, 200);
   const detail = await call('GET', `${files}/content?path=${encodeURIComponent(renamed)}`);
-  assert.deepEqual(detail.json.data, { path: renamed, content, size: Buffer.byteLength(content) });
+  const { revision, ...file } = detail.json.data;
+  assert.deepEqual(file, { path: renamed, content, size: Buffer.byteLength(content) });
+  assert.match(revision, /^[a-f0-9]{64}$/);
   const list = await call('GET', `${files}?path=${encodeURIComponent(folder)}`);
   assert.equal(list.json.data.total, 1);
   assert.deepEqual(list.json.data.items.map(({ path }) => path), [renamed]);
@@ -486,6 +488,29 @@ test('异步文件操作在任务完成后报告成功，校验移动、权限�
   assert.ok(panel.state.files.some(({ path }) => path === `${next}/extracted/展开.txt`));
 });
 
+test('文件保存核对远端内容，拒绝旧版本、符号链接和无效标识', async () => {
+  const [s] = (await call('GET', '/api/servers')).json.data;
+  const prefix = `/api/servers/${s.id}/files`;
+  const path = '/test.txt';
+  const entry = { path, name: 'test.txt', content: '原文\r\n', isDir: false, isSymlink: false };
+  panel.state.files = [entry];
+  const { revision } = (await call('GET', `${prefix}/content?path=/test.txt`)).json.data;
+  const save = (content, version = revision) => call('POST', `${prefix}/save`, { path, content, revision: version });
+  assert.equal((await save('第一次修改')).status, 200);
+  const before = panel.state.calls.length;
+  assert.equal((await save('旧窗口修改')).status, 409);
+  assert.equal((await save('错误标识', '')).status, 400);
+  entry.isSymlink = true;
+  assert.equal((await call('POST', `${prefix}/save`, { path, content: '链接' })).status, 409);
+  assert.equal(entry.content, '第一次修改');
+  assert.ok(!panel.state.calls.slice(before).some((c) => c.key === 'POST /files/save'));
+  entry.isSymlink = false;
+  const latest = (await call('GET', `${prefix}/content?path=/test.txt`)).json.data;
+  const results = await Promise.all([save('窗口一', latest.revision), save('窗口二', latest.revision)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(panel.state.calls.slice(before).filter((c) => c.key === 'POST /files/save').length, 1);
+});
+
 test('模拟面板联调：定时任务列表、暂停、执行、日志与删除', async () => {
   const [server] = (await call('GET', '/api/servers')).json.data;
   const prefix = `/api/servers/${server.id}`;
@@ -495,11 +520,25 @@ test('模拟面板联调：定时任务列表、暂停、执行、日志与删�
   assert.equal(list.json.data[0].name, '模拟巡检');
   assert.ok(!Object.hasOwn(list.json.data[0], 'secret'));
   const cron = `${prefix}/cronjobs/42`;
+  for (const enable of [undefined, 'false', 0, null]) {
+    assert.equal((await call('POST', `${cron}/status`, { enable })).status, 400);
+  }
+  assert.equal((await call('POST', `${cron}/delete`, { cleanData: 'false' })).status, 400);
+  assert.equal(panel.state.cronjobs[0].status, 'Enable');
   assert.equal((await call('POST', `${cron}/status`, { enable: false })).status, 200);
   assert.equal(panel.state.cronjobs[0].status, 'Disable');
   assert.equal((await call('POST', `${cron}/run`)).status, 200);
   const records = await call('GET', `${cron}/records`);
   assert.equal(records.json.data[0].status, 'Success');
+  panel.state.cronjobs[0].records = Array.from({ length: 21 }, (_, i) => ({ id: 21 - i, status: 'Success', secret: 'dummy' }));
+  const first = (await call('GET', `${cron}/records?page=1`)).json.data;
+  assert.equal(first.items.length, 20);
+  assert.equal(first.hasNext, true);
+  const second = (await call('GET', `${cron}/records?page=2`)).json.data;
+  assert.equal(second.hasNext, false);
+  assert.deepEqual(second.items.map((item) => item.id), [1]);
+  assert.ok(!Object.hasOwn(second.items[0], 'secret'));
+  assert.equal((await call('GET', `${cron}/records?page=-1`)).status, 400);
   assert.equal((await call('GET', `${prefix}/records/42/log`)).json.data, '模拟输出');
   assert.equal((await call('POST', `${cron}/delete`, { cleanData: false })).status, 200);
   assert.deepEqual(panel.state.cronjobs, []);
@@ -656,6 +695,9 @@ test('只读模式：可查看和刷新，变更操作被拒绝', async () => {
   const settingsRoute = `/api/servers/${servers[0].id}/container-settings`;
   assert.equal((await call('GET', `${settingsRoute}?name=nginx`)).status, 403);
   assert.equal((await call('POST', settingsRoute, { name: 'nginx' })).status, 403);
+  for (const endpoint of ['files/save', 'cronjobs/42/status', 'cronjobs/42/delete', 'cronjobs/42/run']) {
+    assert.equal((await call('POST', `/api/servers/${servers[0].id}/${endpoint}`, {})).status, 403);
+  }
   assert.equal((await call('POST', '/api/maintenance/time/check', { serverIds: [servers[0].id] })).status, 200);
   assert.equal((await call('POST', '/api/maintenance/resources', { serverIds: [servers[0].id] })).status, 200);
   assert.equal((await call('POST', '/api/maintenance/time/sync', { serverIds: [servers[0].id] })).status, 403);

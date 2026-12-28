@@ -26,7 +26,15 @@ for (const [name, group, panel, key] of panels) {
     { path: '/workspace', name: 'workspace', isDir: true, isSymlink: false },
     { path: '/workspace/readme.txt', name: 'readme.txt', isDir: false, isSymlink: false, content: '1Panel Fleet 本地演示\n' },
   ];
-  panel.state.cronjobs = [{ id: 1, name: '演示巡检', type: 'shell', spec: '0 3 * * *', status: 'Disable', script: 'echo check' }];
+  const records = Array.from({ length: 21 }, (_, i) => ({
+    id: 100 + i, startTime: new Date(Date.now() - (i + 1) * 3600000).toISOString(),
+    status: i === 0 ? 'Failed' : 'Success', message: i === 0 ? '模拟巡检超时' : '巡检完成',
+  }));
+  panel.state.cronjobs = [
+    { id: 1, name: '演示巡检', type: 'shell', spec: '0 3 * * *', status: 'Disable', script: 'echo check' },
+    { id: 2, name: '每小时巡检', type: 'shell', spec: '0 * * * *', status: 'Enable', script: 'echo hourly',
+      records, lastRecordStatus: records[0].status, lastRecordTime: records[0].startTime },
+  ];
   const url = await panel.listen();
   app.store.addServer({ name, url, group, note: '', keyId: '', skipTls: false, apiKeyEnc: app.store.encrypt(key) });
 }
